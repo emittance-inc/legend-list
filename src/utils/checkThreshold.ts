@@ -11,10 +11,12 @@ export function isOutsideThresholdHysteresis(distance: number, atThreshold: bool
 }
 
 // A new length re-arms an edge. A new array of the same length re-arms it only with a content size
-// change. Replacing an array without measured content progress does not re-arm it.
+// change. Replacing an array without measured content progress does not re-arm it, nor does
+// data that arrives while the callback's request is pending.
 export function didThresholdDataChange(snapshot: ThresholdSnapshot | undefined, context: ThresholdSnapshot) {
     return (
         !!snapshot &&
+        !snapshot.isRequestPending &&
         (snapshot.dataLength !== context.dataLength ||
             (snapshot.data !== context.data && snapshot.contentSize !== context.contentSize))
     );
@@ -30,13 +32,16 @@ export const checkThreshold = (
     context: ThresholdSnapshot,
     onReached: (dist: number) => boolean,
     setSnapshot: (snap: ThresholdSnapshot | undefined) => void,
+    allowEmptyDataChange = false,
 ) => {
     // Distance from the edge in absolute terms.
     // Positive values mean we are away from the edge, negative values can happen when content shrinks.
     const absDistance = Math.abs(distance);
     // We treat the boundary as reached either when the caller explicitly says so (`atThreshold`)
     // or when the measured distance sits inside the user-provided `threshold` window.
-    const within = context.dataLength !== 0 && (atThreshold || (threshold > 0 && absDistance <= threshold));
+    const within =
+        (context.dataLength !== 0 || allowEmptyDataChange) &&
+        (atThreshold || (threshold > 0 && absDistance <= threshold));
     const didScroll = snapshot?.scroll !== context.scroll;
     // Observe motion inside the hysteresis band before a later layout-only exit.
     if (snapshot) snapshot.scroll = context.scroll;

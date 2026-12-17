@@ -1,5 +1,5 @@
 import { schedulePreservedEndAnchorCorrection } from "@/core/bootstrapInitialScroll";
-import { calculateItemsInView } from "@/core/calculateItemsInView";
+import { calculateItemsInView, schedulePendingDataChangeLayout } from "@/core/calculateItemsInView";
 import { resolveContainerItemMetadata } from "@/core/containerItemMetadata";
 import { doMaintainScrollAtEnd } from "@/core/doMaintainScrollAtEnd";
 import { setSize } from "@/core/setSize";
@@ -94,9 +94,19 @@ function mergeItemSizeUpdateResult(result: ItemSizeUpdateResult, next: ItemSizeU
 
 function flushItemSizeUpdates(ctx: StateContext, result: ItemSizeUpdateResult) {
     const state = ctx.state;
+    // The parent's data-change layout pass consumes these sizes and preserves the
+    // old positions for MVCP. A child measurement must not overwrite them first.
+    if (state.didDataChange && !state.isFirst && state.previousIndexByKey !== state.indexByKey) {
+        schedulePendingDataChangeLayout(ctx);
+        if (result.shouldMaintainScrollAtEnd) {
+            state.scheduledWork.microtask(
+                () => doMaintainScrollAtEnd(ctx, { immediate: true }),
+                "dataChangeItemSizeFollow",
+            );
+        }
+        return;
+    }
     if (result.shouldMaintainScrollAtEnd && Platform.OS === "web") {
-        // Let React commit the geometry, then give maintenance ownership
-        // before the preserved correction (including for animated follows).
         queueMicrotask(() => doMaintainScrollAtEnd(ctx, { immediate: true }));
     }
     if (result.needsRecalculate) {
@@ -157,6 +167,10 @@ export function updateItemSizesBatch(ctx: StateContext, measurements: ItemSizeMe
     const previousTotalSize = state.totalSize;
 
     for (const measurement of measurements) {
+        const { height, width } = measurement.size;
+        // Fabric's measure() can report NaN for a container with no layout yet. A NaN size would make
+        // totalSize NaN, which never equals itself and re-renders forever; onLayout reports it later.
+        if (!Number.isFinite(height) || !Number.isFinite(width)) continue;
         // Measurements can arrive after recycling. Only explicit imperative sizes,
         // which have no container id, bypass the current-assignment check.
         const ownsMeasuredItem =
@@ -172,6 +186,12 @@ export function updateItemSizesBatch(ctx: StateContext, measurements: ItemSizeMe
             const nextResult = applyItemSize(ctx, measurement.itemKey, measurement.size, metadata);
             mergeItemSizeUpdateResult(result, nextResult);
         }
+    }
+
+    // Total-size subscribers can commit synchronously, hiding a browser end clamp.
+    // Capture it before publishing; the follow microtask uses the committed geometry.
+    if (result.shouldMaintainScrollAtEnd && Platform.OS === "web") {
+        doMaintainScrollAtEnd(ctx, { prepareOnly: true });
     }
 
     // Publish the batch total before recalculating scroll positions. If the total is unchanged,
@@ -327,7 +347,7 @@ export function updateOneItemSize(
 
     // On web, prefer whole-pixel sizes to avoid cumulative subpixel gaps/overlaps with transforms
     const size = Platform.OS === "web" ? Math.round(rawSize) : roundSize(rawSize);
-    if (prevSizeKnown !== size) state.positionsAreCurrent = false;
+    if (prevSizeKnown !== size && prevSize !== size) state.positionsAreCurrent = false;
     sizesKnown.set(itemKey, size);
 
     // Update averages per item type

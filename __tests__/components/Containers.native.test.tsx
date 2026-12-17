@@ -5,6 +5,7 @@ import "../setup";
 
 import { scheduleContainerLayout } from "@/core/scheduleContainerLayout";
 import { type StateContext, StateProvider, set$, useStateContext } from "@/state/state";
+import type { ContentExtentComponentInternalProps } from "@/types.internal";
 import { createMockState } from "../__mocks__/createMockState";
 import { act, render } from "../helpers/testingLibrary";
 
@@ -99,6 +100,7 @@ describe("Containers native", () => {
             function GeometrySetup({ children }: { children: React.ReactNode }) {
                 ctx = useStateContext();
                 ctx.state = createMockState();
+                ctx.state.props.anchoredEndSpace = { anchorIndex: 0 } as any;
                 ctx.values.set("numColumns", 1);
                 ctx.values.set("numContainersPooled", 1);
                 ctx.values.set("readyToRender", true);
@@ -149,6 +151,96 @@ describe("Containers native", () => {
             });
             expect(beforeCommit).toEqual({ extent: 1000, rowPosition: 600 });
             expect(geometry()).toEqual({ extent: 1000, rowPosition: 900 });
+            unmount();
+        });
+    }
+
+    it("keeps the Fabric content extent off the Animated path without anchored end space", async () => {
+        mock.module("@/components/Container", () => ({ Container: () => null }));
+        const { Containers } = await import("../../src/components/Containers.native?no-anchored-end-space");
+        let ctx: StateContext;
+        function GeometrySetup({ children }: { children: React.ReactNode }) {
+            ctx = useStateContext();
+            if (!ctx.state) {
+                ctx.state = createMockState();
+                ctx.values.set("numColumns", 1);
+                ctx.values.set("numContainersPooled", 1);
+                ctx.values.set("readyToRender", true);
+                ctx.values.set("totalSize", 1000);
+            }
+            return children;
+        }
+        const { toJSON, unmount } = render(
+            <StateProvider>
+                <GeometrySetup>
+                    <Containers
+                        freshDataTransitionEpoch={0}
+                        getRenderedItem={() => null}
+                        horizontal={false}
+                        recycleItems={false}
+                    />
+                </GeometrySetup>
+            </StateProvider>,
+        );
+        // An Animated height would make every size change an extra native commit outside React.
+        expect((toJSON() as any).props.style.height).toBe(1000);
+        act(() => set$(ctx!, "totalSize", 1200));
+        expect((toJSON() as any).props.style.height).toBe(1200);
+        unmount();
+    });
+
+    for (const horizontal of [false, true]) {
+        it(`${horizontal ? "does not wrap a horizontal layer in" : "hands the committed extent to"} an integration's content extent wrapper`, async () => {
+            const { Containers } = await import(
+                `../../src/components/Containers.native?content-extent-${horizontal ? "x" : "y"}`
+            );
+            const received: number[] = [];
+            function ContentExtent({ children, committedSize }: ContentExtentComponentInternalProps) {
+                received.push(committedSize);
+                return React.createElement("content-extent", null, children);
+            }
+            let ctx: StateContext;
+            function Content() {
+                ctx = useStateContext();
+                // Set up once, so a re-render doesn't reset totalSize after the test changes it.
+                if (!ctx.state) {
+                    ctx.state = createMockState({ props: { contentExtentComponentInternal: ContentExtent } as any });
+                    // The layer's end margin cancels the trailing gap, so the wrapper must include it.
+                    ctx.columnWrapperStyle = horizontal ? { columnGap: 12 } : { rowGap: 12 };
+                    ctx.values.set("numColumns", 1);
+                    ctx.values.set("numContainersPooled", 0);
+                    ctx.values.set("readyToRender", true);
+                    ctx.values.set("totalSize", 1000);
+                }
+                return (
+                    <Containers
+                        freshDataTransitionEpoch={0}
+                        getRenderedItem={() => null}
+                        horizontal={horizontal}
+                        recycleItems={false}
+                    />
+                );
+            }
+            const { toJSON, unmount } = render(
+                <StateProvider>
+                    <Content />
+                </StateProvider>,
+            );
+            const tree = toJSON() as any;
+            if (horizontal) {
+                // Only vertical lists are wrapped: the keyboard integration's end space is a bottom inset.
+                expect(tree.type).not.toBe("content-extent");
+                expect(tree.props.style.minWidth).toBe(1000);
+                expect(received).toHaveLength(0);
+            } else {
+                expect(tree.type).toBe("content-extent");
+                expect(tree.children[0].props.style.minHeight).toBe(1000);
+                expect(received.at(-1)).toBe(988);
+
+                // The wrapper only sees a shrink once React commits it with the row positions.
+                act(() => set$(ctx!, "totalSize", 700));
+                expect(received.at(-1)).toBe(688);
+            }
             unmount();
         });
     }

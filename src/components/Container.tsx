@@ -1,4 +1,3 @@
-// biome-ignore lint/style/useImportType: Leaving this out makes it crash in some environments
 import * as React from "react";
 import { useMemo, useRef } from "react";
 
@@ -8,10 +7,12 @@ import { useContainerMeasurement } from "@/hooks/useContainerMeasurement";
 import { Platform } from "@/platform/Platform";
 import type { DimensionValue, LooseView, StyleProp, ViewStyle } from "@/platform/scrollview-types";
 import { ContextContainer, type ContextContainerType } from "@/state/ContextContainer";
-import { useArr$, useStateContext } from "@/state/state";
+import { useArr$, useListContext } from "@/state/state";
 import type { ColumnWrapperStyle, StickyHeaderConfig } from "@/types.base";
 import { type GetRenderedItem, typedMemo } from "@/types.internal";
 import { isHorizontalRTL } from "@/utils/rtl";
+
+const useRegisterViewRef = React.useInsertionEffect ?? React.useLayoutEffect;
 
 export function getContainerPositionStyle({
     columnWrapperStyle,
@@ -96,16 +97,17 @@ export const Container = typedMemo(function Container<ItemT>({
     renderVersion?: number;
     stickyHeaderConfig?: StickyHeaderConfig;
 }) {
-    const ctx = useStateContext();
-    const { columnWrapperStyle, animatedScrollY } = ctx;
-    const isHorizontalRTLList = isHorizontalRTL(ctx.state);
-    const positionComponentInternal = ctx.state.props.positionComponentInternal;
-    const stickyPositionComponentInternal = ctx.state.props.stickyPositionComponentInternal;
+    const { live: ctx, render: renderCtx } = useListContext();
+    const { columnWrapperStyle, animatedScrollY } = renderCtx;
+    const isHorizontalRTLList = isHorizontalRTL(renderCtx.state);
+    const positionComponentInternal = renderCtx.state.props.positionComponentInternal;
+    const stickyPositionComponentInternal = renderCtx.state.props.stickyPositionComponentInternal;
 
-    const [column = 0, span = 1, data, numColumns = 1, extraData, isSticky] = useArr$([
+    const [column = 0, span = 1, data, itemIndex, numColumns = 1, extraData, isSticky] = useArr$([
         `containerColumn${id}`,
         `containerSpan${id}`,
         `containerItemData${id}`,
+        `containerItemIndex${id}`,
         "numColumns",
         "extraData",
         `containerSticky${id}`,
@@ -132,7 +134,7 @@ export const Container = typedMemo(function Container<ItemT>({
         () =>
             getContainerPositionStyle({
                 columnWrapperStyle,
-                contentContainerAlignItems: ctx.state.props.contentContainerAlignItems,
+                contentContainerAlignItems: renderCtx.state.props.contentContainerAlignItems,
                 hasItemSeparator: !!ItemSeparatorComponent,
                 horizontal,
                 isHorizontalRTLList,
@@ -146,25 +148,54 @@ export const Container = typedMemo(function Container<ItemT>({
             otherAxisPos,
             otherAxisSize,
             columnWrapperStyle,
-            ctx.state.props.contentContainerAlignItems,
+            renderCtx.state.props.contentContainerAlignItems,
             numColumns,
             ItemSeparatorComponent,
         ],
     );
 
-    const renderedItemInfo = useMemo(
-        () => (itemKey !== undefined ? getRenderedItem(itemKey, id) : null),
+    // Cache the read flag with its render, so learning that the index was read
+    // does not itself invalidate the row on the next layout-only commit.
+    const renderCache = useMemo(
+        () => ({ readsIndex: false, value: undefined as ReturnType<GetRenderedItem> | undefined }),
         [itemKey, data, extraData],
     );
+    const cached = renderCache.value;
+    const getItemType = renderCtx.state.props.getItemType;
+    // A new index changes the output only if renderItem read it or the item's type changes.
+    if (
+        cached === undefined ||
+        (cached &&
+            cached.index !== itemIndex &&
+            (renderCache.readsIndex ||
+                (!!getItemType &&
+                    cached.type !== undefined &&
+                    itemIndex !== undefined &&
+                    (getItemType(cached.item, itemIndex) ?? "") !== cached.type)))
+    ) {
+        renderCache.readsIndex = false;
+        renderCache.value =
+            itemKey !== undefined
+                ? getRenderedItem(
+                      itemKey,
+                      id,
+                      () => {
+                          renderCache.readsIndex = true;
+                      },
+                      renderCtx,
+                  )
+                : null;
+    }
+    const renderedItemInfo = renderCache.value;
     const { renderedItem } = renderedItemInfo || {};
 
-    const contextValue = useMemo<ContextContainerType>(() => {
+    useRegisterViewRef(() => {
         ctx.viewRefs.set(id, ref);
-        return {
-            containerId: id,
-            triggerLayout,
+        return () => {
+            if (ctx.viewRefs.get(id) === ref) ctx.viewRefs.delete(id);
         };
-    }, [id, triggerLayout]);
+    }, [ctx, id]);
+    const contextValue = useMemo<ContextContainerType>(() => ({ containerId: id, triggerLayout }), [id, triggerLayout]);
 
     const PositionComponent = isSticky
         ? stickyPositionComponentInternal

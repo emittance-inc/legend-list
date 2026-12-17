@@ -1,7 +1,10 @@
 import { IsNewArchitecture } from "@/constants-platform";
 import { getViewPositionOffset } from "@/core/calculateOffsetWithOffsetPosition";
 import { getContentInsetTop, getScrollRangeEnd } from "@/core/clampScrollOffset";
+import { hasNativeScrollToStart } from "@/core/nativeScrollToStart";
+import { getObservedScrollOffset } from "@/core/observedScroll";
 import { retargetAnimatedEndScroll } from "@/core/retargetAnimatedEndScroll";
+import { shouldMaintainScrollAtEndOnDataChange } from "@/core/shouldMaintainScrollAtEndOnDataChange";
 import { Platform } from "@/platform/Platform";
 import { getContentInsetEnd } from "@/state/getContentInsetEnd";
 import { getContentSize } from "@/state/getContentSize";
@@ -240,9 +243,18 @@ export function prepareMVCP(
     const state = ctx.state;
     const { idsInView, positions, props } = state;
     const {
-        maintainVisibleContentPosition: { data: mvcpData, size: mvcpScroll, shouldRestorePosition },
+        maintainVisibleContentPosition: {
+            autoscrollToTopThreshold,
+            data: mvcpData,
+            size: mvcpScroll,
+            shouldRestorePosition,
+        },
     } = props;
     const isWeb = Platform.OS === "web";
+    // A list aligned to and kept at its end is read from the bottom, so the last visible item stays in place and
+    // changes move the content above it.
+    const anchorCandidateIds =
+        props.alignItemsAtEnd && props.maintainScrollAtEnd ? [...idsInView].reverse() : idsInView;
 
     const now = Date.now();
     const enableMVCPAnchorLock = isWeb && (!!dataChanged || !!state.mvcpAnchorLock);
@@ -277,6 +289,7 @@ export function prepareMVCP(
     const explicitAnchor = state.visibleContentAnchor;
     const shouldMVCP = !!explicitAnchor || (dataChanged ? mvcpData : mvcpScroll);
     const indexByKey = state.indexByKey;
+    const previousIndexByKey = dataChanged ? (state.previousIndexByKey ?? indexByKey) : indexByKey;
     const prevScroll = state.scroll;
     const prevTotalSize = getContentSize(ctx);
     if (shouldMVCP) {
@@ -302,15 +315,14 @@ export function prepareMVCP(
             // If we're currently scrolling to a target index, do MVCP for its position
             targetId = scrollingTo?.key ?? getId(state, scrollTarget);
         } else if (idsInView.length > 0 && state.didContainersLayout && !dataChanged) {
-            // Do MVCP for the first item fully in view
-            targetId = idsInView.find((id) => indexByKey.get(id) !== undefined);
+            // Do MVCP for the first item fully in view, or the last one when read from the bottom
+            targetId = anchorCandidateIds.find((id) => indexByKey.get(id) !== undefined);
         }
 
         if (dataChanged && idsInView.length > 0 && state.didContainersLayout) {
             // Capture visible anchors for fallback in case the primary anchor disappears after data updates.
-            for (let i = 0; i < idsInView.length; i++) {
-                const id = idsInView[i];
-                const index = indexByKey.get(id);
+            for (const id of anchorCandidateIds) {
+                const index = previousIndexByKey.get(id);
                 if (index !== undefined) {
                     const position = positions[index];
                     if (position !== undefined) {
@@ -321,7 +333,7 @@ export function prepareMVCP(
         }
 
         if (targetId !== undefined && prevPosition === undefined) {
-            const targetIndex = indexByKey.get(targetId);
+            const targetIndex = previousIndexByKey.get(targetId);
             if (targetIndex !== undefined) {
                 prevPosition = positions[targetIndex];
             }
@@ -440,7 +452,8 @@ export function prepareMVCP(
                 (scrollingToViewPosition > 0 || scrollingTo.viewPositionFallback)
             ) {
                 const targetIndex = scrollingTo.index!;
-                const newSize = getItemSize(ctx, targetId!, targetIndex, state.props.data[targetIndex]);
+                // Position rebuilding can retarget an end request after targetId was captured.
+                const newSize = getItemSize(ctx, getId(state, targetIndex), targetIndex, state.props.data[targetIndex]);
                 const prevSize = scrollingTo.itemSize;
                 if (prevSize !== undefined && newSize !== prevSize) {
                     if (shouldRetargetEndScroll) {
@@ -475,6 +488,34 @@ export function prepareMVCP(
                 positionDiff,
             });
 
+            // Instant end following owns the end, rather than the visible row anchor. An anchor adjustment
+            // would leave the list short of the end, or wait on native for a clamp that may never arrive.
+            const follow = state.props.maintainScrollAtEnd;
+            const shouldMaintainEnd =
+                follow &&
+                !follow.animated &&
+                (dataChanged
+                    ? shouldMaintainScrollAtEndOnDataChange(state)
+                    : adjustmentSource === "item-size"
+                      ? follow.onItemLayout
+                      : adjustmentSource === "layout" && follow.onLayout) &&
+                state.didFinishInitialScroll &&
+                !state.isDragging &&
+                state.userScrollContentSize === undefined &&
+                !state.visibleContentAnchor &&
+                !state.scrollingTo &&
+                !ctx.scrollRequestTracker?.isWaitingToRun() &&
+                peek$(ctx, "isFollowingEnd");
+            if (shouldMaintainEnd) {
+                const endOffset = getScrollRangeEnd(ctx);
+                if (state.scroll > endOffset) {
+                    // The platform clamps shrinking content to its new end; keep JS there without a command.
+                    state.scroll = endOffset;
+                    state.scrollPending = endOffset;
+                }
+                positionDiff = endOffset - state.scroll;
+            }
+
             if (Platform.OS === "android" && !dataChanged && scrollTarget === undefined) {
                 const maxScroll = getScrollRangeEnd(ctx);
                 if (state.scroll > maxScroll + MVCP_POSITION_EPSILON) {
@@ -501,12 +542,45 @@ export function prepareMVCP(
 
             if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
                 const shouldSkipAdjustForMaintainedEnd =
-                    (state.maintainingScrollAtEnd === "pending-animated" ||
+                    ((state.maintainingScrollAtEnd === "pending-animated" ||
                         state.maintainingScrollAtEnd === "animated") &&
-                    peek$(ctx, "isWithinMaintainScrollAtEndThreshold");
+                        peek$(ctx, "isWithinMaintainScrollAtEndThreshold")) ||
+                    // Web following retains ownership between animation requests, even when
+                    // streaming growth moves the end beyond the threshold before the next frame.
+                    (isWeb &&
+                        props.maintainScrollAtEnd?.animated &&
+                        (state.pendingMaintainScrollAtEnd ||
+                            (dataChanged
+                                ? shouldMaintainScrollAtEndOnDataChange(state)
+                                : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) &&
+                        state.didFinishInitialScroll &&
+                        !state.endFollowInterrupted &&
+                        peek$(ctx, "isFollowingEnd") &&
+                        (!state.scrollingTo || state.scrollingTo.isScrollToEnd) &&
+                        !ctx.scrollRequestTracker?.isWaitingToRun());
 
                 if (!shouldSkipAdjustForMaintainedEnd) {
-                    requestAdjust(ctx, positionDiff, dataChanged && mvcpData ? "data" : adjustmentSource);
+                    const isDataAdjustment = dataChanged && mvcpData;
+                    const autoscrollToStart =
+                        isWeb &&
+                        isDataAdjustment &&
+                        autoscrollToTopThreshold !== undefined &&
+                        !shouldMaintainEnd &&
+                        !state.scrollingTo &&
+                        !hasNativeScrollToStart(ctx) &&
+                        state.refScroller.current?.isScrollInRange?.() !== false &&
+                        getObservedScrollOffset(ctx, prevScroll) <= autoscrollToTopThreshold;
+
+                    requestAdjust(ctx, positionDiff, isDataAdjustment ? "data" : adjustmentSource);
+
+                    if (autoscrollToStart) {
+                        state.scheduledWork.frame(() => {
+                            if (!state.scrollingTo && !state.pendingScrollToEnd && !hasNativeScrollToStart(ctx)) {
+                                state.mvcpAnchorLock = undefined;
+                                ctx.scrollTo!({ animated: true, offset: 0 });
+                            }
+                        }, "mvcpAutoscrollToStart");
+                    }
                 }
             }
 

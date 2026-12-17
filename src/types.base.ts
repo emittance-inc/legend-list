@@ -272,10 +272,10 @@ interface LegendListSpecificProps<ItemT, TItemType extends string | undefined> {
      * - size (default: true) stabilizes during size/layout changes while scrolling.
      * - data (default: false) stabilizes when the data array changes.
      * - shouldRestorePosition can opt out specific items from data-change anchoring.
+     * - autoscrollToTopThreshold animates to the start after anchoring near the start.
      * - undefined (default) enables scroll stabilization but skips data-change anchoring.
      * - true enables both JS behaviors; false disables both.
-     * Native iOS maintainVisibleContentPosition is enabled when either size or data stabilization is enabled,
-     * and disabled when both are disabled.
+     * Native maintainVisibleContentPosition is enabled when either size or data stabilization is enabled.
      */
     maintainVisibleContentPosition?: boolean | MaintainVisibleContentPositionConfig<ItemT>;
 
@@ -441,6 +441,15 @@ interface LegendListSpecificProps<ItemT, TItemType extends string | undefined> {
     recycleItems?: boolean;
 
     /**
+     * Opt-in: mounts items on the first commit on Fabric and web using `estimatedListSize`
+     * or the window size instead of waiting for layout. When data arrives in a mounted
+     * empty list with stable layout, the visible rows mount in the same commit as the data.
+     * Best used with known item sizes. Measurements can still change the visible range.
+     * @default false
+     */
+    showImmediately?: boolean;
+
+    /**
      * Ref to the underlying ScrollView component.
      */
     refScrollView?: React.Ref<any>;
@@ -504,6 +513,11 @@ export type LegendListPropsBase<
     (DataModeProps<ItemT, TItemType> | ChildrenModeProps);
 
 export interface MaintainVisibleContentPositionConfig<ItemT = any> {
+    /**
+     * After anchoring, animates to the start if the pre-adjustment offset was at or within this threshold.
+     * Use with `data: true` to animate after prepending rows.
+     */
+    autoscrollToTopThreshold?: number;
     data?: boolean;
     size?: boolean;
     shouldRestorePosition?: (item: ItemT, index: number, data: readonly ItemT[]) => boolean;
@@ -849,14 +863,16 @@ export type OnViewableItemsChanged<ItemT> = ((info: OnViewableItemsChangedInfo<I
 
 export interface ViewabilityConfig {
     /**
-     * A unique ID to identify this viewability config
+     * A unique ID to identify this viewability config. Required when using multiple configs.
      */
     id?: string;
 
     /**
      * Minimum amount of time (in milliseconds) that an item must be physically viewable before the
      * viewability callback will be fired. A high number means that scrolling through content without
-     * stopping will not mark the content as viewable.
+     * stopping will not mark the content as viewable. Reported items leaving view are marked as no
+     * longer viewable immediately. Re-entering items must stay visible for the full duration again.
+     * Infinity prevents new items from becoming viewable without scheduling a timer.
      */
     minimumViewTime?: number | undefined;
 

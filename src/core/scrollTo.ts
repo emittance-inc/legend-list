@@ -2,8 +2,10 @@ import { calculateOffsetWithOffsetPosition } from "@/core/calculateOffsetWithOff
 import { cancelScrollCompletionChecks } from "@/core/cancelImperativeScroll";
 import { clampScrollOffset } from "@/core/clampScrollOffset";
 import { doScrollTo } from "@/core/doScrollTo";
+import { getMaintainedWebEndOffset } from "@/core/getCurrentTargetOffset";
 import { getItemSpaceOffset } from "@/core/getStartOffsetAdjustment";
 import { initialScrollCompletion, initialScrollWatchdog } from "@/core/initialScrollSession";
+import { cancelNativeScrollToStart } from "@/core/nativeScrollToStart";
 import { updateScroll } from "@/core/updateScroll";
 import { Platform } from "@/platform/Platform";
 import type { StateContext } from "@/state/state";
@@ -149,6 +151,7 @@ export function scrollTo(
     params: InternalScrollTarget & { noScrollingTo?: boolean; forceScroll?: boolean },
 ) {
     const state = ctx.state;
+    cancelNativeScrollToStart(ctx);
     const { noScrollingTo, forceScroll, ...scrollTarget } = params;
     const { animated, isInitialScroll, offset: scrollTargetOffset, precomputedWithViewOffset } = scrollTarget;
     const {
@@ -162,7 +165,8 @@ export function scrollTo(
         ? scrollTargetOffset
         : calculateOffsetWithOffsetPosition(ctx, scrollTargetOffset, scrollTarget);
     const shouldPreserveRawInitialOffsetRequest = !!isInitialScroll && state.initialScrollSession?.kind === "offset";
-    const targetOffset = clampScrollOffset(ctx, requestedOffset, scrollTarget);
+    const targetOffset =
+        getMaintainedWebEndOffset(ctx, scrollTarget) ?? clampScrollOffset(ctx, requestedOffset, scrollTarget);
     const offset = shouldPreserveRawInitialOffsetRequest ? requestedOffset : targetOffset;
 
     // Disable scroll adjust while scrolling so that it doesn't do extra work affecting the target offset
@@ -180,6 +184,8 @@ export function scrollTo(
             targetOffset,
         };
         if (!isInitialScroll) {
+            // The replacement owns its offset samples, including the optimistic update for an instant scroll.
+            state.pendingNativeMVCPAdjust = undefined;
             state.scrollTargetPinnedRange = getTargetViewportRenderRange(ctx, targetOffset, scrollTarget.index);
             if (state.scrollTargetPinnedRange) {
                 state.scrollForNextCalculateItemsInView = undefined;

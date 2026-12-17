@@ -14,11 +14,39 @@ import { getScrollVelocity } from "@/utils/getScrollVelocity";
 import { hasActiveInitialScroll } from "@/utils/hasActiveInitialScroll";
 import { isInMVCPActiveMode } from "@/utils/isInMVCPActiveMode";
 
+// Settling alone does not own browser motion. List writes update state.scroll;
+// an external jump reverses below that offset, the previous observation, and
+// any active end target. Clamps and movement toward our own target stay owned.
+export function isWebScrollAwayFromEnd(
+    ctx: StateContext,
+    newScroll: number,
+    previousComparableScroll: number,
+    previousNativeScroll: number | undefined,
+) {
+    const { state } = ctx;
+    const { scrollingTo } = state;
+    return (
+        Platform.OS === "web" &&
+        newScroll < previousComparableScroll - 1 &&
+        !state.pendingNativeMVCPAdjust &&
+        (!scrollingTo ||
+            ((scrollingTo.isInitialScroll || scrollingTo.isScrollToEnd) &&
+                newScroll < (scrollingTo.targetOffset ?? scrollingTo.offset) - 1)) &&
+        ((!hasActiveInitialScroll(state) && !scrollingTo) || newScroll < (previousNativeScroll ?? newScroll) - 1)
+    );
+}
+
 export function updateScroll(
     ctx: StateContext,
     newScroll: number,
     forceUpdate?: boolean,
-    options?: { fromNativeScrollEvent?: boolean; markHasScrolled?: boolean; nativeGeometryChanged?: boolean },
+    options?: {
+        fromLayoutClamp?: boolean;
+        fromNativeScrollEvent?: boolean;
+        markHasScrolled?: boolean;
+        nativeGeometryChanged?: boolean;
+        previousNativeScroll?: number;
+    },
 ) {
     const state = ctx.state;
     const { ignoreScrollFromMVCP, lastScrollAdjustForHistory, scrollAdjustHandler, scrollHistory, scrollingTo } = state;
@@ -34,8 +62,11 @@ export function updateScroll(
     const adjustChanged =
         lastScrollAdjustForHistory !== undefined && Math.abs(adjust - lastScrollAdjustForHistory) > 0.1;
 
-    if (adjustChanged) {
+    if (adjustChanged || options?.nativeGeometryChanged) {
         scrollHistory.length = 0;
+    }
+    if (options?.nativeGeometryChanged) {
+        state.scrollForNextCalculateItemsInView = undefined;
     }
 
     state.lastScrollAdjustForHistory = adjust;
@@ -43,7 +74,7 @@ export function updateScroll(
     // Don't add to the history if it's initial scroll event otherwise invalid velocity will be calculated
     // Don't add to the history if we are scrolling to an offset
     if (scrollingTo === undefined && !(scrollHistory.length === 0 && newScroll === state.scroll)) {
-        if (!adjustChanged) {
+        if (!adjustChanged && !options?.nativeGeometryChanged) {
             // Skip history samples while scrollAdjust is changing since those jumps are synthetic
             scrollHistory.push({ scroll: newScroll, time: currentTime });
         }
@@ -86,16 +117,18 @@ export function updateScroll(
         !adjustChanged &&
         scrollingTo === undefined &&
         !state.pendingNativeMVCPAdjust;
-    if (isUserScrollEvent) {
+    if (isUserScrollEvent && !options?.nativeGeometryChanged) {
+        // Geometry corrections do not indicate a new user direction.
         // The first sample after a pause has zero velocity, but a fresh direction.
         state.scrollBufferDirection = newScroll > prevScroll ? 1 : -1;
     }
     const didCancelMaintainScrollAtEnd =
-        isUserScrollEvent &&
         !!(state.maintainingScrollAtEnd || state.pendingMaintainScrollAtEnd || peek$(ctx, "isFollowingEnd")) &&
         (Platform.OS === "web"
-            ? newScroll < previousComparableScroll - 1
-            : !options?.nativeGeometryChanged &&
+            ? !!options?.fromNativeScrollEvent &&
+              isWebScrollAwayFromEnd(ctx, newScroll, previousComparableScroll, options.previousNativeScroll)
+            : isUserScrollEvent &&
+              !options?.nativeGeometryChanged &&
               !state.maintainingScrollAtEnd &&
               !state.pendingMaintainScrollAtEnd &&
               !state.isDragging &&
@@ -131,8 +164,6 @@ export function updateScroll(
     const scrollLength = state.scrollLength;
     const isLargeUserScrollJump =
         scrollLength > 0 && scrollingTo === undefined && scrollDelta > scrollLength && !state.pendingNativeMVCPAdjust;
-    const scrollVelocity = getScrollVelocity(state);
-    updateAdaptiveRender(ctx, scrollVelocity, { forceLight: isLargeUserScrollJump });
     const lastCalculated = state.scrollLastCalculate;
     // During MVCP stabilization we cannot rely on the normal scroll delta threshold.
     const useAggressiveItemRecalculation = isInMVCPActiveMode(state);
@@ -142,9 +173,13 @@ export function updateScroll(
         didResolvePendingNativeMVCPAdjust ||
         didCancelMaintainScrollAtEnd ||
         allowedEdge !== undefined ||
+        options?.nativeGeometryChanged ||
         forceUpdate ||
         lastCalculated === undefined ||
         Math.abs(state.scroll - lastCalculated) > 2;
+    // Velocity feeds only the range recalculation and adaptive render; skip it on events that use neither.
+    const scrollVelocity = shouldUpdate || state.props.adaptiveRender ? getScrollVelocity(state) : 0;
+    updateAdaptiveRender(ctx, scrollVelocity, { forceLight: isLargeUserScrollJump });
 
     if (shouldUpdate) {
         state.scrollLastCalculate = state.scroll;
@@ -173,7 +208,8 @@ export function updateScroll(
             state.pendingNativeMVCPAdjust = undefined;
             state.userScrollAnchorReset = { keys: new Set() };
             state.scheduledWork.cancel("mvcpRecalculate");
-            flushSync(runCalculateItems);
+            if (options?.fromLayoutClamp) runCalculateItems();
+            else flushSync(runCalculateItems);
             scheduleFullDrawDistancePrewarm(ctx);
         } else {
             runCalculateItems();
@@ -191,5 +227,8 @@ export function updateScroll(
 
         state.dataChangeNeedsScrollUpdate = false;
         state.lastScrollDelta = 0;
+    } else {
+        // Small scroll deltas can cross the end tolerance without recalculating items.
+        checkThresholds(ctx, allowedEdge);
     }
 }
