@@ -5,7 +5,7 @@ import { getStickyPushLimit } from "@/components/stickyPositionUtils";
 import { POSITION_OUT_OF_VIEW } from "@/constants";
 import { IsNewArchitecture } from "@/constants-platform";
 import { useValue$ } from "@/hooks/useValue$";
-import { useArr$, useStateContext } from "@/state/state";
+import { useArr$, useListContext } from "@/state/state";
 import type { StickyHeaderConfig } from "@/types.base";
 import { typedMemo } from "@/types.internal";
 import { getComponent } from "@/utils/getComponent";
@@ -90,7 +90,7 @@ const PositionViewSticky = typedMemo(function PositionViewSticky({
     stickyHeaderConfig?: StickyHeaderConfig;
     children: React.ReactNode;
 }) {
-    const ctx = useStateContext();
+    const { render: ctx } = useListContext();
     const [
         position = POSITION_OUT_OF_VIEW,
         alignItemsAtEndPadding = 0,
@@ -107,6 +107,8 @@ const PositionViewSticky = typedMemo(function PositionViewSticky({
         `containerItemKey${id}`,
         `containerItemIndex${id}`,
         "totalSize",
+        // Re-render when a scroll settles so the commit carries the settled offset.
+        "stickySettle",
     ]);
     const pushLimit = React.useMemo(
         () => getStickyPushLimit(ctx.state, itemIndex, itemKey),

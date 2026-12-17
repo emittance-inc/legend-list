@@ -3,10 +3,28 @@ import { IsNewArchitecture } from "@/constants-platform";
 import { calculateItemsInView } from "@/core/calculateItemsInView";
 import { peek$, type StateContext, set$ } from "@/state/state";
 import { getInitialContainerPoolSize } from "@/utils/containerPool";
-import { getEffectiveDrawDistance } from "@/utils/getEffectiveDrawDistance";
+import { getEffectiveDrawDistance, isSparePoolPending } from "@/utils/getEffectiveDrawDistance";
 
 export function doInitialAllocateContainers(ctx: StateContext): boolean | undefined {
-    // Allocate containers
+    if (!allocateInitialContainerPool(ctx)) return;
+    const state = ctx.state;
+    if (!IsNewArchitecture || state.lastLayout || state.hasEstimatedInitialLayout) {
+        if (state.initialScroll && !state.hasEstimatedInitialLayout) {
+            requestAnimationFrame(() => {
+                // immediate render causes issues with initial index position
+                calculateItemsInView(ctx, { dataChanged: true, doMVCP: true });
+            });
+        } else {
+            // Reuse positions from the first render unless data or columns changed while waiting for layout.
+            const reuseInitialPositions =
+                !state.didLoad && state.positionsAreCurrent && !state.didDataChange && !state.didColumnsChange;
+            calculateItemsInView(ctx, { dataChanged: !reuseInitialPositions, doMVCP: true });
+        }
+    }
+    return true;
+}
+
+export function allocateInitialContainerPool(ctx: StateContext) {
     const state = ctx.state;
     const {
         scrollLength,
@@ -44,23 +62,11 @@ export function doInitialAllocateContainers(ctx: StateContext): boolean | undefi
         }
 
         set$(ctx, "numContainers", numContainers);
-        set$(ctx, "numContainersPooled", getInitialContainerPoolSize(data.length, numContainers));
-
-        if (!IsNewArchitecture || state.lastLayout) {
-            if (state.initialScroll) {
-                requestAnimationFrame(() => {
-                    // immediate render causes issues with initial index position
-                    calculateItemsInView(ctx, { dataChanged: true, doMVCP: true });
-                });
-            } else {
-                // The first render already initialized keys and positions. Do not
-                // discard that work when layout first supplies a viewport, unless data
-                // or columns changed while allocation was waiting for layout.
-                const reuseInitialPositions =
-                    !state.didLoad && state.positionsAreCurrent && !state.didDataChange && !state.didColumnsChange;
-                calculateItemsInView(ctx, { dataChanged: !reuseInitialPositions, doMVCP: true });
-            }
-        }
+        set$(
+            ctx,
+            "numContainersPooled",
+            isSparePoolPending(state) ? numContainers : getInitialContainerPoolSize(data.length, numContainers),
+        );
 
         return true;
     }

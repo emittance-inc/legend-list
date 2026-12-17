@@ -14,13 +14,13 @@ import { updateViewableItems } from "@/core/viewability";
 import { batchedUpdates } from "@/platform/batchedUpdates";
 import { Platform } from "@/platform/Platform";
 import { getContentSize } from "@/state/getContentSize";
-import { peek$, type StateContext, set$ } from "@/state/state";
+import { type DeferredListeners, peek$, type StateContext, set$ } from "@/state/state";
 import type { InternalState, ScrollAdjustmentSource } from "@/types.internal";
 import { checkAllSizesKnown } from "@/utils/checkAllSizesKnown";
 import { getExpandedContainerPoolSize } from "@/utils/containerPool";
 import { findAvailableContainers } from "@/utils/findAvailableContainers";
 import type { DrawDistanceMode } from "@/utils/getEffectiveDrawDistance";
-import { getEffectiveDrawDistance } from "@/utils/getEffectiveDrawDistance";
+import { getEffectiveDrawDistance, isSparePoolPending } from "@/utils/getEffectiveDrawDistance";
 import { getId } from "@/utils/getId";
 import { getItemSize } from "@/utils/getItemSize";
 import { getScrollVelocity } from "@/utils/getScrollVelocity";
@@ -44,14 +44,22 @@ function getProjectedBufferAdjustment(scrollVelocity: number, trailingBuffer: nu
 
 function scheduleRenderRangeProjectionSettle(ctx: StateContext) {
     const state = ctx.state;
-    state.scheduledWork.timeout(
-        () => {
+    const key = "renderRangeProjection";
+    state.renderRangeProjectionSettleAt = performance.now() + RENDER_RANGE_PROJECTION_SETTLE_DELAY;
+    if (state.scheduledWork.has(key)) {
+        return;
+    }
+
+    const settle = () => {
+        const remaining = Math.ceil(state.renderRangeProjectionSettleAt! - performance.now());
+        if (remaining > 0) {
+            state.scheduledWork.timeout(settle, remaining, key);
+        } else {
             state.scrollHistory.length = 0;
             state.triggerCalculateItemsInView?.();
-        },
-        RENDER_RANGE_PROJECTION_SETTLE_DELAY,
-        "renderRangeProjection",
-    );
+        }
+    };
+    state.scheduledWork.timeout(settle, RENDER_RANGE_PROJECTION_SETTLE_DELAY, key);
 }
 
 function findCurrentStickyIndex(stickyArray: number[], scroll: number, state: InternalState): number {
@@ -136,7 +144,10 @@ function handleStickyRecycling(
         const arrayIdx = stickyArray.indexOf(itemIndex);
         if (arrayIdx === -1) {
             state.stickyContainerPool.delete(containerIndex);
-            set$(ctx, `containerSticky${containerIndex}`, false);
+            // Pinned rows join the pool without becoming sticky; releasing them must not re-render them.
+            if (peek$(ctx, `containerSticky${containerIndex}`)) {
+                set$(ctx, `containerSticky${containerIndex}`, false);
+            }
             continue;
         }
 
@@ -167,9 +178,21 @@ function handleStickyRecycling(
 }
 
 interface VisibleRangeState {
+    endBuffered?: number | null;
     endNoBuffer: number | null;
     firstFullyOnScreenIndex: number | undefined;
+    startBuffered?: number | null;
     startNoBuffer: number | null;
+}
+
+export interface PreparedRange {
+    drawDistance: number;
+    idsInView: InternalState["idsInView"];
+    scroll: number;
+    scrollBottom: number;
+    scrollBottomBuffered: number;
+    scrollTopBuffered: number;
+    totalSize: number;
 }
 
 function trackVisibleRange(
@@ -230,10 +253,56 @@ function maybeEmitFirstVisibleItemChanged(state: InternalState, index: number | 
     onFirstVisibleItemChanged({ index, item: state.props.data[index], key });
 }
 
+function finishRange(
+    ctx: StateContext,
+    range: VisibleRangeState,
+    scrollLength: number,
+    viewability: InternalState["viewabilityConfigCallbackPairs"],
+    phase?: "estimated" | "bootstrap" | "ready",
+    finishSticky?: () => void,
+) {
+    if (phase === "estimated") return;
+    if (phase === "bootstrap") {
+        evaluateBootstrapInitialScroll(ctx);
+        return;
+    }
+
+    const { state } = ctx;
+    const { startNoBuffer, endNoBuffer, startBuffered: bufferedStart, endBuffered: bufferedEnd } = range;
+    maybeEmitFirstVisibleItemChanged(state, startNoBuffer);
+
+    if (phase === "ready" && !state.didContainersLayout) {
+        const isInitialLayoutReady = hasActiveInitialScroll(state)
+            ? checkAllSizesKnown(state, state.startBuffered, state.endBuffered)
+            : checkAllSizesKnown(state, state.startNoBuffer, state.endNoBuffer) ||
+              checkAllSizesKnown(state, state.startBuffered, state.endBuffered);
+        if (isInitialLayoutReady) {
+            setDidLayout(ctx);
+            handleInitialScrollLayoutReady(ctx);
+        }
+    }
+
+    // A calculated empty range must clear reported rows and pending dwell.
+    if (viewability) {
+        updateViewableItems(
+            state,
+            ctx,
+            viewability,
+            scrollLength,
+            startNoBuffer ?? 0,
+            endNoBuffer ?? -1,
+            bufferedStart ?? startNoBuffer ?? 0,
+            bufferedEnd ?? endNoBuffer ?? -1,
+        );
+    }
+
+    finishSticky?.();
+}
+
 function updateVisibleRangeForCachedRange(
     ctx: StateContext,
-    viewabilityConfigCallbackPairs: InternalState["viewabilityConfigCallbackPairs"],
     scrollLength: number,
+    viewability: InternalState["viewabilityConfigCallbackPairs"],
     scroll: number,
     scrollBottom: number,
 ) {
@@ -271,46 +340,20 @@ function updateVisibleRangeForCachedRange(
         idsInView: getIdsInVisibleRange(state, visibleRange),
     });
 
-    maybeEmitFirstVisibleItemChanged(state, visibleRange.startNoBuffer);
-
-    if (
-        viewabilityConfigCallbackPairs &&
-        (state.props.hasExternalScroll || (visibleRange.startNoBuffer !== null && visibleRange.endNoBuffer !== null))
-    ) {
-        updateViewableItems(
-            state,
-            ctx,
-            viewabilityConfigCallbackPairs,
-            scrollLength,
-            visibleRange.startNoBuffer ?? 0,
-            visibleRange.endNoBuffer ?? -1,
-            startBuffered,
-            endBuffered,
-        );
-    }
+    visibleRange.startBuffered = startBuffered;
+    visibleRange.endBuffered = endBuffered;
+    finishRange(ctx, visibleRange, scrollLength, viewability);
 }
 
-function emitVisibleRange(ctx: StateContext) {
+export function schedulePendingDataChangeLayout(ctx: StateContext) {
     const state = ctx.state;
-    const { endBuffered, endNoBuffer, startBuffered, startNoBuffer, viewabilityConfigCallbackPairs } = state;
-
-    maybeEmitFirstVisibleItemChanged(state, startNoBuffer);
-
-    if (
-        viewabilityConfigCallbackPairs &&
-        (state.props.hasExternalScroll || (startNoBuffer !== null && endNoBuffer !== null))
-    ) {
-        updateViewableItems(
-            state,
-            ctx,
-            viewabilityConfigCallbackPairs,
-            state.scrollLength,
-            startNoBuffer ?? 0,
-            endNoBuffer ?? -1,
-            startBuffered ?? startNoBuffer ?? 0,
-            endBuffered ?? endNoBuffer ?? -1,
-        );
-    }
+    state.scheduledWork.microtask(() => {
+        // A normal commit handles this before the microtask. Suspense can keep its
+        // layout effects disconnected while the visible list still receives scrolls.
+        if (!state.isUnmounted && state.didDataChange && state.previousIndexByKey !== state.indexByKey) {
+            calculateItemsInView(ctx, { dataChanged: true, doMVCP: true });
+        }
+    }, "dataChangeLayout");
 }
 
 export function calculateItemsInView(
@@ -318,13 +361,30 @@ export function calculateItemsInView(
     params: {
         doMVCP?: boolean;
         dataChanged?: boolean;
+        didMeasureEstimatedLayout?: boolean;
         drawDistanceMode?: DrawDistanceMode;
         forceFullItemPositions?: boolean;
         mvcpAdjustmentSource?: ScrollAdjustmentSource;
         scrollVelocity?: number;
+        preparedRange?: PreparedRange;
+        preparedScroll?: number;
+        reusePositions?: boolean;
     } = {},
 ) {
     const state = ctx.state;
+    let result: PreparedRange | undefined;
+    // Render refreshes key lookups before the parent's data-change layout pass.
+    // If keys moved, preserve the old positions/slots until that pass captures MVCP.
+    // Stable indices (such as an append) can still update while Suspense hides effects.
+    if (state.didDataChange && !state.isFirst && !params.dataChanged && state.previousIndexByKey !== state.indexByKey) {
+        if (!state.previousIndexByKey) return;
+        for (const [key, index] of state.previousIndexByKey) {
+            if (state.indexByKey.get(key) !== index) {
+                schedulePendingDataChangeLayout(ctx);
+                return;
+            }
+        }
+    }
     batchedUpdates(() => {
         const {
             columns,
@@ -339,13 +399,15 @@ export function calculateItemsInView(
             scrollLength,
             sizes,
             startBufferedId: startBufferedIdOrig,
-            viewabilityConfigCallbackPairs,
+            viewabilityConfigCallbackPairs: viewability,
         } = state;
         const { data } = state.props;
         const stickyHeaderIndicesArr = state.props.stickyHeaderIndicesArr || [];
         const stickyHeaderIndicesSet = state.props.stickyHeaderIndicesSet || new Set<number>();
         const drawDistance = getEffectiveDrawDistance(ctx, params.drawDistanceMode);
-        const { dataChanged, doMVCP, forceFullItemPositions, mvcpAdjustmentSource } = params;
+        const { dataChanged, didMeasureEstimatedLayout, forceFullItemPositions, preparedScroll, reusePositions } =
+            params;
+        const { hasEstimatedInitialLayout } = state;
         const bootstrapInitialScrollState =
             state.initialScrollSession?.kind === "bootstrap" ? state.initialScrollSession.bootstrap : undefined;
         const suppressInitialScrollSideEffects = !!bootstrapInitialScrollState;
@@ -369,13 +431,15 @@ export function calculateItemsInView(
         // const scrollExtra = Math.max(-16, Math.min(16, speed)) * 24;
 
         const { initialScroll, queuedInitialLayout } = state;
-        const scrollState = suppressInitialScrollSideEffects
-            ? (bootstrapInitialScrollState?.scroll ?? state.scroll)
-            : !queuedInitialLayout && hasActiveInitialScroll(state) && initialScroll
-              ? // Before the initial layout settles, keep viewport math anchored to the
-                // current initial-scroll target instead of transient native adjustments.
-                resolveInitialScrollOffset(ctx, initialScroll)
-              : state.scroll;
+        const scrollState =
+            preparedScroll ??
+            (suppressInitialScrollSideEffects
+                ? (bootstrapInitialScrollState?.scroll ?? state.scroll)
+                : !queuedInitialLayout && hasActiveInitialScroll(state) && initialScroll
+                  ? // Before the initial layout settles, keep viewport math anchored to the
+                    // current initial-scroll target instead of transient native adjustments.
+                    resolveInitialScrollOffset(ctx, initialScroll)
+                  : state.scroll);
 
         let scrollAdjustPending = 0;
         let scroll = 0;
@@ -406,12 +470,22 @@ export function calculateItemsInView(
             const currentStickyIdx =
                 stickyHeaderIndicesArr.length > 0 ? findCurrentStickyIndex(stickyHeaderIndicesArr, scroll, state) : -1;
             const nextActiveStickyIndex = currentStickyIdx >= 0 ? stickyHeaderIndicesArr[currentStickyIdx] : -1;
-            const stickyIndexDidChange = previousStickyIndex !== nextActiveStickyIndex;
+            // The prepared index is already visible, but its callback belongs to the first committed layout.
+            const beforeFill = state.stickyIndexBeforePreparedFill;
+            if (
+                beforeFill !== undefined &&
+                preparedScroll === undefined &&
+                (!hasEstimatedInitialLayout || suppressInitialScrollSideEffects)
+            ) {
+                state.stickyIndexBeforePreparedFill = undefined;
+            }
             if (currentStickyIdx >= 0 || previousStickyIndex >= 0) {
                 set$(ctx, "activeStickyIndex", nextActiveStickyIndex);
             }
             const shouldNotifyStickyHeaderChange =
-                !!onStickyHeaderChange && stickyHeaderIndicesArr.length > 0 && stickyIndexDidChange;
+                !!onStickyHeaderChange &&
+                stickyHeaderIndicesArr.length > 0 &&
+                ((beforeFill ?? previousStickyIndex) !== nextActiveStickyIndex || didMeasureEstimatedLayout);
             return {
                 activeStickyIndex: nextActiveStickyIndex,
                 currentStickyIdx,
@@ -465,10 +539,16 @@ export function calculateItemsInView(
             // An external owner's negative offset is preceding content, not native bounce.
             const overscrollBeforeContent = state.props.hasExternalScroll ? 0 : Math.max(0, -nativeScrollState);
             scrollBottom = Math.max(scrollStart, scroll + scrollLength + overscrollBeforeContent);
-            // Spend the top buffer above the first item or under the header below the viewport.
-            const unusedTopBuffer = state.props.hasExternalScroll ? 0 : Math.max(0, scrollBufferTop - scroll);
             scrollTopBuffered = scrollStart - scrollBufferTop + projectedBufferAdjustment;
-            scrollBottomBuffered = scrollBottom + scrollBufferBottom + unusedTopBuffer + projectedBufferAdjustment;
+            scrollBottomBuffered = scrollBottom + scrollBufferBottom + projectedBufferAdjustment;
+            // An external owner's negative offset is preceding content, not unused top buffer.
+            if (scrollTopBuffered < 0 && scrollStart >= 0 && state.didFullDrawDistancePrewarm) {
+                // After the first paint, prewarm rows below it so they are mounted before a fling.
+                scrollBottomBuffered = Math.max(
+                    scrollBottomBuffered,
+                    scrollLength + scrollBufferTop + scrollBufferBottom + (state.props.estimatedItemSize ?? 0),
+                );
+            }
         };
         updateScrollRange();
 
@@ -479,6 +559,7 @@ export function calculateItemsInView(
         // Check precomputed scroll range to see if we can skip this check
         if (
             enableScrollForNextCalculateItemsInView &&
+            !hasEstimatedInitialLayout &&
             !suppressInitialScrollSideEffects &&
             !dataChanged &&
             !forceFullItemPositions &&
@@ -493,18 +574,21 @@ export function calculateItemsInView(
             ) {
                 // On web, MVCP anchor lock still needs a pass even inside the cached range window.
                 if (Platform.OS !== "web" || !isInMVCPActiveMode(state)) {
-                    updateVisibleRangeForCachedRange(
-                        ctx,
-                        viewabilityConfigCallbackPairs,
-                        scrollLength,
-                        scroll,
-                        scrollBottom,
-                    );
+                    updateVisibleRangeForCachedRange(ctx, scrollLength, viewability, scroll, scrollBottom);
                     stickyState?.finishCalculateItemsInView?.();
                     return;
                 }
             }
         }
+
+        // A deferred item-size correction must land in any pass that repositions items, or they move without it.
+        const shouldApplyDeferredMVCP =
+            !hasEstimatedInitialLayout && !params.doMVCP && state.scheduledWork.has("mvcpRecalculate");
+        if (shouldApplyDeferredMVCP) {
+            state.scheduledWork.cancel("mvcpRecalculate");
+        }
+        const doMVCP = !hasEstimatedInitialLayout && (params.doMVCP || shouldApplyDeferredMVCP);
+        const mvcpAdjustmentSource = shouldApplyDeferredMVCP ? "item-size" : params.mvcpAdjustmentSource;
 
         ////// Update item positions and do MVCP
         // Handle maintainVisibleContentPosition adjustment early
@@ -513,27 +597,33 @@ export function calculateItemsInView(
                 ? prepareMVCP(ctx, dataChanged, mvcpAdjustmentSource)
                 : undefined;
 
-        if (dataChanged) {
-            resetLayoutCachesForDataChange(state);
+        if (!reusePositions) {
+            if (dataChanged) resetLayoutCachesForDataChange(state);
+            // Start at the earliest invalidated position instead of recalculating from index 0.
+            const startIndex =
+                forceFullItemPositions || dataChanged
+                    ? 0
+                    : (positionRecalculationStartIndex ?? state.startBuffered ?? 0);
+            const optimizeForVisibleWindow =
+                !forceFullItemPositions &&
+                !dataChanged &&
+                numColumns > 1 &&
+                positionRecalculationStartIndex !== undefined;
+            updateItemPositions(ctx, dataChanged, {
+                doMVCP,
+                // A changed size shifts every following position. The scrolling early-exit
+                // would leave the untouched suffix in the old coordinate space.
+                forceFullUpdate: !!forceFullItemPositions || positionRecalculationStartIndex !== undefined,
+                optimizeForVisibleWindow,
+                scrollBottomBuffered,
+                scrollVelocity: speed,
+                startIndex,
+            });
         }
-
-        // Update all positions upfront so we can assume they're correct
-        // Start at the earliest invalidated position instead of recalculating from index 0.
-        const startIndex =
-            forceFullItemPositions || dataChanged ? 0 : (positionRecalculationStartIndex ?? state.startBuffered ?? 0);
-        const optimizeForVisibleWindow =
-            !forceFullItemPositions && !dataChanged && numColumns > 1 && positionRecalculationStartIndex !== undefined;
-
-        updateItemPositions(ctx, dataChanged, {
-            doMVCP,
-            // A changed size shifts every following position. The scrolling early-exit
-            // would leave the untouched suffix in the old coordinate space.
-            forceFullUpdate: !!forceFullItemPositions || positionRecalculationStartIndex !== undefined,
-            optimizeForVisibleWindow,
-            scrollBottomBuffered,
-            scrollVelocity: speed,
-            startIndex,
-        });
+        // Advance the position snapshot for later pending renders and the eventual commit.
+        if (state.previousIndexByKey) {
+            state.previousIndexByKey = indexByKey;
+        }
 
         // Appends can grow content size while the scroll offset is unchanged. Refresh the
         // cached content size after positions update so the next scroll-range cache reflects
@@ -576,6 +666,38 @@ export function calculateItemsInView(
 
         if (dataChanged) {
             stickyState = resolveStickyState();
+        }
+
+        // Publication already put the range and slots in live state. Measurements can
+        // invalidate positions, and an intervening range calculation replaces idsInView.
+        const phase = hasEstimatedInitialLayout
+            ? "estimated"
+            : suppressInitialScrollSideEffects
+              ? "bootstrap"
+              : queuedInitialLayout
+                ? undefined
+                : "ready";
+
+        const finishSticky = stickyState?.finishCalculateItemsInView;
+        const preparedRange = params.preparedRange;
+        if (
+            preparedRange &&
+            state.positionsAreCurrent &&
+            positionRecalculationStartIndex === undefined &&
+            state.idsInView === preparedRange.idsInView &&
+            state.containerSyncAdjust === scrollAdjustPending &&
+            !state.scrollingTo &&
+            !state.pendingScrollResolve &&
+            !state.scrollTargetPinnedRange &&
+            drawDistance === preparedRange.drawDistance &&
+            scroll === preparedRange.scroll &&
+            scrollBottom === preparedRange.scrollBottom &&
+            scrollBottomBuffered === preparedRange.scrollBottomBuffered &&
+            scrollTopBuffered === preparedRange.scrollTopBuffered &&
+            totalSize === preparedRange.totalSize
+        ) {
+            finishRange(ctx, state, scrollLength, viewability, phase, finishSticky);
+            return;
         }
 
         ////// Prepare for loop
@@ -670,10 +792,10 @@ export function calculateItemsInView(
             }
         }
 
+        visibleRange.endBuffered = endBuffered;
+        visibleRange.startBuffered = startBuffered;
         Object.assign(state, visibleRange, {
-            endBuffered,
             idsInView: getIdsInVisibleRange(state, visibleRange),
-            startBuffered,
             startBufferedId,
         });
 
@@ -724,6 +846,8 @@ export function calculateItemsInView(
             alwaysRenderIndicesSet.has(index) ||
             (hasScrollTargetPinnedRange && index >= scrollTargetPinnedStart && index <= scrollTargetPinnedEnd);
 
+        // Container signals notify after the sync loop so each subscriber runs once per pass.
+        const deferred: DeferredListeners = new Map();
         // Place newly added items into containers
         if (
             (startBuffered !== null && endBuffered !== null) ||
@@ -834,13 +958,13 @@ export function calculateItemsInView(
                                 state.sizesKnown.has(id) ||
                                 resolveContainerItemMetadata(state, containerIndex, i, data[i]).fixedItemSize !==
                                     undefined;
-                            set$(ctx, `containerLayoutReady${containerIndex}`, isLayoutReady);
+                            set$(ctx, `containerLayoutReady${containerIndex}`, isLayoutReady, deferred);
                         }
                     }
 
-                    set$(ctx, `containerItemKey${containerIndex}`, id);
-                    set$(ctx, `containerItemIndex${containerIndex}`, i);
-                    set$(ctx, `containerItemData${containerIndex}`, data[i]);
+                    set$(ctx, `containerItemKey${containerIndex}`, id, deferred);
+                    set$(ctx, `containerItemIndex${containerIndex}`, i, deferred);
+                    set$(ctx, `containerItemData${containerIndex}`, data[i], deferred);
 
                     // Update cache when adding new item
                     containerItemKeys!.set(id, containerIndex);
@@ -851,12 +975,12 @@ export function calculateItemsInView(
                     const isSticky = stickyHeaderIndicesSet.has(i);
                     const isPinnedRender = isPinnedRenderIndex(i);
                     if (isSticky) {
-                        set$(ctx, containerSticky, true);
+                        set$(ctx, containerSticky, true, deferred);
                         // Add container to sticky pool
                         state.stickyContainerPool.add(containerIndex);
                     } else {
                         if (peek$(ctx, containerSticky)) {
-                            set$(ctx, containerSticky, false);
+                            set$(ctx, containerSticky, false, deferred);
                         }
                         if (isPinnedRender) {
                             // This pool also protects alwaysRender/internal pin containers from reuse.
@@ -874,7 +998,13 @@ export function calculateItemsInView(
                 if (numContainers !== prevNumContainers) {
                     set$(ctx, "numContainers", numContainers);
                     if (numContainers > peek$(ctx, "numContainersPooled")) {
-                        set$(ctx, "numContainersPooled", getExpandedContainerPoolSize(dataLength, numContainers));
+                        set$(
+                            ctx,
+                            "numContainersPooled",
+                            isSparePoolPending(state)
+                                ? numContainers
+                                : getExpandedContainerPoolSize(dataLength, numContainers),
+                        );
                     }
                 }
             }
@@ -885,7 +1015,8 @@ export function calculateItemsInView(
         }
 
         // Handle sticky container recycling
-        if (state.stickyContainerPool.size > 0) {
+        const hasStickyContainers = state.stickyContainerPool.size > 0;
+        if (hasStickyContainers) {
             handleStickyRecycling(
                 ctx,
                 stickyHeaderIndicesArr,
@@ -899,8 +1030,20 @@ export function calculateItemsInView(
 
         const pendingRemovalSet = pendingRemoval.length > 0 ? new Set(pendingRemoval) : undefined;
         let didChangePositions = false;
-        // Update top positions of all containers
+        let didChangeIndex = false;
+        // Grid spans and RTL positions can change independently of the row tops.
+        const canReuseContainerSync = numColumns === 1 && !isHorizontalRTL(state);
+        const syncOnlyChanged =
+            canReuseContainerSync &&
+            state.containerSyncAdjust === scrollAdjustPending &&
+            !dataChanged &&
+            !state.didDataChange &&
+            !forceFullItemPositions &&
+            !hasStickyContainers;
+        state.containerSyncAdjust = canReuseContainerSync ? scrollAdjustPending : undefined;
+
         for (let i = 0; i < numContainers; i++) {
+            if (syncOnlyChanged && !changedContainerIds?.has(i)) continue;
             const itemKey = peek$(ctx, `containerItemKey${i}`);
 
             // If it's pending removal, then it's not in view anymore
@@ -918,22 +1061,24 @@ export function calculateItemsInView(
 
                 // Clear sticky state if this was a sticky container
                 if (state.stickyContainerPool.has(i)) {
-                    set$(ctx, `containerSticky${i}`, false);
+                    set$(ctx, `containerSticky${i}`, false, deferred);
                     // Remove container from sticky pool
                     state.stickyContainerPool.delete(i);
                 }
 
-                set$(ctx, `containerItemKey${i}`, undefined);
-                set$(ctx, `containerItemIndex${i}`, undefined);
-                set$(ctx, `containerItemData${i}`, undefined);
-                set$(ctx, `containerPosition${i}`, POSITION_OUT_OF_VIEW);
-                set$(ctx, `containerColumn${i}`, -1);
-                set$(ctx, `containerSpan${i}`, 1);
+                set$(ctx, `containerItemKey${i}`, undefined, deferred);
+                set$(ctx, `containerItemIndex${i}`, undefined, deferred);
+                set$(ctx, `containerItemData${i}`, undefined, deferred);
+                set$(ctx, `containerPosition${i}`, POSITION_OUT_OF_VIEW, deferred);
+                set$(ctx, `containerColumn${i}`, -1, deferred);
+                set$(ctx, `containerSpan${i}`, 1, deferred);
             } else {
                 const itemIndex = indexByKey.get(itemKey);
                 if (itemIndex !== undefined) {
+                    didChangeIndex ||= peek$(ctx, `containerItemIndex${i}`) !== itemIndex;
                     didChangePositions =
                         syncMountedContainer(ctx, i, itemIndex, {
+                            deferred,
                             scrollAdjustPending,
                             updateLayout: true,
                         }).didChangePosition || didChangePositions;
@@ -941,63 +1086,48 @@ export function calculateItemsInView(
             }
         }
 
+        for (const [listener, value] of deferred) {
+            listener(value);
+        }
+
         if (changedContainerIds && (IsNewArchitecture || Platform.OS === "web")) {
             scheduleContainerLayout(ctx, changedContainerIds);
+        } else if (Platform.OS === "web" && didChangeIndex) {
+            // Retained rows changed order; wake the coordinator to sort DOM order without remeasuring.
+            set$(ctx, "containerLayoutEpoch", (peek$(ctx, "containerLayoutEpoch") ?? 0) + 1);
         }
 
         if (Platform.OS === "web" && didChangePositions) {
             set$(ctx, "lastPositionUpdate", Date.now());
         }
 
-        if (suppressInitialScrollSideEffects) {
-            evaluateBootstrapInitialScroll(ctx);
+        if (preparedScroll !== undefined) {
+            result = {
+                drawDistance,
+                idsInView: state.idsInView,
+                scroll,
+                scrollBottom,
+                scrollBottomBuffered,
+                scrollTopBuffered,
+                totalSize,
+            };
             return;
         }
 
         if (ctx.renderUpdate.isActive) {
             // User callbacks cannot run during a render. They run once it commits, from the
             // ranges that are current by then.
-            const finishStickyState = stickyState?.finishCalculateItemsInView;
             const activeStickyIndex = stickyState?.activeStickyIndex;
             ctx.renderUpdate.callbacks.push(() => {
-                emitVisibleRange(ctx);
-                if (finishStickyState && peek$(ctx, "activeStickyIndex") === activeStickyIndex) {
-                    finishStickyState();
+                finishRange(ctx, ctx.state, ctx.state.scrollLength, ctx.state.viewabilityConfigCallbackPairs);
+                if (finishSticky && peek$(ctx, "activeStickyIndex") === activeStickyIndex) {
+                    finishSticky();
                 }
             });
             return;
         }
 
-        maybeEmitFirstVisibleItemChanged(state, visibleRange.startNoBuffer);
-
-        if (!queuedInitialLayout && !state.didContainersLayout) {
-            const isInitialLayoutReady = hasActiveInitialScroll(state)
-                ? checkAllSizesKnown(state, state.startBuffered, state.endBuffered)
-                : checkAllSizesKnown(state, state.startNoBuffer, state.endNoBuffer) ||
-                  checkAllSizesKnown(state, state.startBuffered, state.endBuffered);
-            if (isInitialLayoutReady) {
-                setDidLayout(ctx);
-                handleInitialScrollLayoutReady(ctx);
-            }
-        }
-
-        if (
-            viewabilityConfigCallbackPairs &&
-            (state.props.hasExternalScroll ||
-                (visibleRange.startNoBuffer !== null && visibleRange.endNoBuffer !== null))
-        ) {
-            updateViewableItems(
-                ctx.state,
-                ctx,
-                viewabilityConfigCallbackPairs,
-                scrollLength,
-                visibleRange.startNoBuffer ?? 0,
-                visibleRange.endNoBuffer ?? -1,
-                startBuffered ?? visibleRange.startNoBuffer ?? 0,
-                endBuffered ?? visibleRange.endNoBuffer ?? -1,
-            );
-        }
-
-        stickyState?.finishCalculateItemsInView?.();
+        finishRange(ctx, visibleRange, scrollLength, viewability, phase, finishSticky);
     });
+    return result;
 }

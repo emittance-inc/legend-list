@@ -1,21 +1,23 @@
 // biome-ignore lint/style/useImportType: Leaving this out makes it crash in some environments
 import * as React from "react";
-import { useRef } from "react";
 
 import { ContainerLayoutCoordinator } from "@/components/ContainerLayoutCoordinator";
 import { ContainerSlot } from "@/components/ContainerSlot";
-import { useDOMOrder } from "@/hooks/useDOMOrder";
 import { useFreshDataTransitionVisibility } from "@/hooks/useFreshDataTransitionVisibility";
-import { useArr$, useRenderEpoch, useStateContext } from "@/state/state";
+import { useArr$, useListContext, useRenderEpoch, useStateContext } from "@/state/state";
 import type { StickyHeaderConfig } from "@/types.base";
 import { type GetRenderedItem, typedMemo } from "@/types.internal";
+import { hasActiveInitialScroll } from "@/utils/hasActiveInitialScroll";
 import { isHorizontalRTL } from "@/utils/rtl";
 
-interface ContainersProps<ItemT> {
+export interface ContainersProps<ItemT> {
     activeItemKeys: ReadonlySet<string> | undefined;
+    contentRowGap?: number;
+    footer?: React.ReactNode;
     freshDataTransitionEpoch: number;
     horizontal: boolean;
     recycleItems: boolean;
+    renderRows?: boolean;
     ItemSeparatorComponent?: React.ComponentType<{ leadingItem: ItemT }>;
     getRenderedItem: GetRenderedItem;
     stickyHeaderConfig?: StickyHeaderConfig;
@@ -35,16 +37,15 @@ const ContainersInner = typedMemo(function ContainersInner({
     numColumns,
     children,
 }: ContainersInnerProps) {
-    const ref = useRef<HTMLDivElement | null>(null);
-    const ctx = useStateContext();
+    const { live, render: ctx } = useListContext();
+    const isPrepared = ctx !== live;
     const columnWrapperStyle = ctx.columnWrapperStyle;
     const isHorizontalRTLList = isHorizontalRTL(ctx.state);
     const [otherAxisSize, readyToRender, totalSize] = useArr$(["otherAxisSize", "readyToRender", "totalSize"]);
     useRenderEpoch();
-    const isVisible = useFreshDataTransitionVisibility(!!readyToRender, freshDataTransitionEpoch);
-
-    // Initialize DOM reordering hook - noop in react namtive
-    useDOMOrder(ref);
+    const showEstimatedItems = !!ctx.state.hasEstimatedInitialLayout && !hasActiveInitialScroll(ctx.state);
+    const canShowItems = !!readyToRender || showEstimatedItems;
+    const isVisible = useFreshDataTransitionVisibility(canShowItems, freshDataTransitionEpoch, isPrepared);
 
     const style: React.CSSProperties = horizontal
         ? {
@@ -57,7 +58,7 @@ const ContainersInner = typedMemo(function ContainersInner({
           }
         : { height: totalSize, minWidth: otherAxisSize, opacity: isVisible ? 1 : 0, position: "relative" };
 
-    if (!readyToRender) {
+    if (!canShowItems && !isPrepared) {
         style.pointerEvents = "none";
     }
 
@@ -82,7 +83,7 @@ const ContainersInner = typedMemo(function ContainersInner({
     }
 
     return (
-        <div ref={ref} style={style}>
+        <div style={style}>
             <ContainerLayoutCoordinator>{children}</ContainerLayoutCoordinator>
         </div>
     );
@@ -94,6 +95,7 @@ export const Containers = typedMemo(function Containers<ItemT>({
     freshDataTransitionEpoch,
     horizontal,
     recycleItems,
+    renderRows = true,
     ItemSeparatorComponent,
     getRenderedItem,
     stickyHeaderConfig,
@@ -103,7 +105,7 @@ export const Containers = typedMemo(function Containers<ItemT>({
     useRenderEpoch();
 
     const containers: React.ReactNode[] = [];
-    for (let i = 0; i < numContainersPooled; i++) {
+    for (let i = 0; renderRows && i < numContainersPooled; i++) {
         containers.push(
             <ContainerSlot
                 activeItemKeys={activeItemKeys}

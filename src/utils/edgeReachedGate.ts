@@ -51,7 +51,7 @@ export function canDispatchReachedEdge(
     );
 }
 
-export function markReachedEdge(ctx: StateContext, edge: ReachedEdge) {
+function markReachedEdge(ctx: StateContext, edge: ReachedEdge) {
     const state = ctx.state;
     state.edgeReachedGate = "closed";
     state.edgeReachedGateScroll = state.scroll;
@@ -60,6 +60,33 @@ export function markReachedEdge(ctx: StateContext, edge: ReachedEdge) {
     const snapshot = getThresholdSnapshot(ctx);
     snapshot.didRearmForData = didThresholdDataChange(state[snapshotKey], snapshot);
     state[snapshotKey] = snapshot;
+}
+
+// Suppress data-driven rearming while invoking the callback and until its promise settles.
+// Explicit user gestures retain their existing retry behavior.
+export function dispatchReachedEdge(ctx: StateContext, edge: ReachedEdge, dispatch: () => unknown) {
+    markReachedEdge(ctx, edge);
+    const snapshot = ctx.state[edge === "start" ? "startReachedSnapshot" : "endReachedSnapshot"]!;
+    snapshot.isRequestPending = true;
+    let result: PromiseLike<unknown> | undefined;
+    try {
+        result = dispatch() as PromiseLike<unknown> | undefined;
+    } catch (error) {
+        snapshot.isRequestPending = false;
+        throw error;
+    }
+    if (typeof result?.then === "function") {
+        const settle = () => {
+            snapshot.isRequestPending = false;
+            // Recheck once the request's rows commit, so a page that stays inside the threshold keeps paging.
+            if (!ctx.state.isUnmounted) {
+                ctx.state.scheduledWork.frame(() => ctx.state.reprocessCurrentScroll?.(), "reachedEdgeSettle");
+            }
+        };
+        result.then(settle, settle);
+    } else {
+        snapshot.isRequestPending = false;
+    }
 }
 
 function getThresholdSnapshot(ctx: StateContext): ThresholdSnapshot {

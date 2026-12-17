@@ -43,8 +43,9 @@ jobs:
             - name: Lint
               run: bun run lint
 
+            # Upstream's Expo example does not type-check as of v3.9.4, and upstream's CI skips it too.
             - name: Type-check
-              run: bun run tsc
+              run: bun run tsc:src && bun run tsc:example-web
 
             - name: Test
               run: bun test

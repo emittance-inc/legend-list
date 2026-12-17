@@ -2,13 +2,72 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 import "../setup"; // Import global test setup
 
 import * as doMaintainScrollAtEndModule from "@/core/doMaintainScrollAtEnd";
+import { onScroll } from "@/core/onScroll";
 import { updateScroll } from "@/core/updateScroll";
 import * as flushSyncModule from "@/platform/flushSync";
 import { Platform } from "@/platform/Platform";
 import type { StateContext } from "@/state/state";
 import { peek$ } from "@/state/state";
+import { checkAtBottom } from "@/utils/checkAtBottom";
+import { createImperativeHandle } from "@/utils/createImperativeHandle";
+import * as getScrollVelocityModule from "@/utils/getScrollVelocity";
 import * as requestAdjustModule from "@/utils/requestAdjust";
 import { createMockContext } from "../__mocks__/createMockContext";
+import { installFakeClock } from "../helpers/webScrollHarness";
+
+describe("updateScroll end state after content growth", () => {
+    for (const os of ["ios", "android", "web"] as const) {
+        it(`refreshes isAtEnd for settling offsets below the item recalculation threshold on ${os}`, () => {
+            const originalPlatform = Platform.OS;
+            Platform.OS = os;
+            const calculateItems = mock(() => {});
+            const ctx = createMockContext(
+                { totalSize: 1000 },
+                {
+                    props: { data: ["a"], maintainScrollAtEnd: true, maintainScrollAtEndThreshold: 0 },
+                    queuedInitialLayout: true,
+                    scroll: 700,
+                    scrollLength: 300,
+                    triggerCalculateItemsInView: calculateItems,
+                },
+            );
+            const handle = createImperativeHandle(ctx);
+            const sendScroll = (offset: number) =>
+                onScroll(ctx, {
+                    nativeEvent: {
+                        contentOffset: { x: 0, y: offset },
+                        contentSize: { height: 1065.625, width: 300 },
+                        layoutMeasurement: { height: 300, width: 300 },
+                    },
+                } as any);
+            try {
+                checkAtBottom(ctx);
+                expect(handle.getState().isAtEnd).toBe(true);
+                ctx.state.props.data = ["a", "b"];
+                ctx.values.set("totalSize", 1065.625);
+                // The follow approaches the new end, then settles by less than two pixels.
+                sendScroll(764.125);
+                expect(handle.getState().distanceFromEnd).toBe(1.5);
+                expect(handle.getState().isAtEnd).toBe(false);
+                calculateItems.mockClear();
+                const onAtEnd = mock(() => {});
+                handle.getState().listen("isAtEnd", onAtEnd);
+                for (const gap of [0, 1]) {
+                    sendScroll(765.625 - gap);
+                    expect(handle.getState().distanceFromEnd).toBe(gap);
+                    expect(handle.getState().isAtEnd).toBe(true);
+                }
+                expect(calculateItems).not.toHaveBeenCalled();
+                sendScroll(765.625 - 1.25);
+                expect(handle.getState().isAtEnd).toBe(false);
+                expect(onAtEnd.mock.calls).toEqual([[true], [false]]);
+            } finally {
+                ctx.state.scheduledWork.dispose();
+                Platform.OS = originalPlatform;
+            }
+        });
+    }
+});
 
 describe("updateScroll large user jumps", () => {
     let mockCtx: StateContext;
@@ -213,6 +272,7 @@ describe("updateScroll large user jumps", () => {
     });
 
     it("uses visible-first drawDistance for large user scroll jumps and prewarms the full range", () => {
+        const clock = installFakeClock();
         const triggerCalculateItemsInViewSpy = spyOn(mockCtx.state, "triggerCalculateItemsInView").mockImplementation(
             () => undefined,
         );
@@ -227,10 +287,10 @@ describe("updateScroll large user jumps", () => {
                 scrollVelocity: 0,
             },
         ]);
-        expect(rafCallbacks).toHaveLength(1);
         expect(mockCtx.state.scheduledWork.has("fullDrawDistancePrewarm")).toBe(true);
 
-        rafCallbacks[0](Date.now());
+        clock.advance(100);
+        clock.restore();
 
         expect(triggerCalculateItemsInViewSpy.mock.calls[1]).toEqual([]);
         expect(mockCtx.state.scheduledWork.has("fullDrawDistancePrewarm")).toBe(false);
@@ -238,6 +298,7 @@ describe("updateScroll large user jumps", () => {
     });
 
     it("dedupes full drawDistance prewarm passes across repeated large user scroll jumps", () => {
+        const clock = installFakeClock();
         const triggerCalculateItemsInViewSpy = spyOn(mockCtx.state, "triggerCalculateItemsInView").mockImplementation(
             () => undefined,
         );
@@ -261,8 +322,11 @@ describe("updateScroll large user jumps", () => {
                 }),
             ],
         ]);
-        expect(rafCallbacks).toHaveLength(1);
         expect(mockCtx.state.scheduledWork.has("fullDrawDistancePrewarm")).toBe(true);
+        clock.advance(100);
+        clock.restore();
+
+        expect(triggerCalculateItemsInViewSpy).toHaveBeenCalledTimes(3);
         triggerCalculateItemsInViewSpy.mockRestore();
     });
 
@@ -935,5 +999,28 @@ describe("updateScroll user scroll ownership", () => {
 
         updateScroll(ctx, 600, true, { fromNativeScrollEvent: true });
         expect(ctx.state.visibleContentAnchor).toBeUndefined();
+    });
+});
+
+describe("updateScroll per-event work", () => {
+    it("skips adaptive-render and velocity work when adaptive render is off and the range does not recalculate", () => {
+        Platform.OS = "ios";
+        const ctx = createMockContext(
+            { readyToRender: true },
+            { scroll: 100, scrollLastCalculate: 100, scrollLength: 100 },
+        );
+        const cancelSpy = spyOn(ctx.state.scheduledWork, "cancel");
+        const velocitySpy = spyOn(getScrollVelocityModule, "getScrollVelocity");
+        try {
+            for (const offset of [100.5, 101, 101.5, 102]) {
+                updateScroll(ctx, offset, false, { fromNativeScrollEvent: true });
+            }
+            expect(cancelSpy).not.toHaveBeenCalledWith("adaptiveRender");
+            expect(velocitySpy).not.toHaveBeenCalled();
+            expect(peek$(ctx, "adaptiveRender")).toBe("normal");
+        } finally {
+            cancelSpy.mockRestore();
+            velocitySpy.mockRestore();
+        }
     });
 });

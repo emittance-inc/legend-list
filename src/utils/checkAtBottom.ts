@@ -4,7 +4,7 @@ import { peek$, type StateContext, set$ } from "@/state/state";
 import { checkThreshold } from "@/utils/checkThreshold";
 import {
     canDispatchReachedEdge,
-    markReachedEdge,
+    dispatchReachedEdge,
     type ReachedEdge,
     resetSharedEdgeGateIfOutsideHysteresis,
 } from "@/utils/edgeReachedGate";
@@ -25,8 +25,13 @@ export function checkAtBottom(ctx: StateContext, allowedEdge?: ReachedEdge, allo
 
     const contentSize = getContentSize(ctx);
     const distanceFromEnd = contentSize - scroll - scrollLength;
+    // Empty results can leave padding or other content at the end; estimates and alignment runway do not count.
+    const allowEmptyDataChange =
+        state.props.data.length === 0 &&
+        !!state.endReachedSnapshot?.dataLength &&
+        contentSize - (peek$(ctx, "alignItemsAtEndPadding") || 0) > (state.pendingTotalSize ?? state.totalSize);
     resetSharedEdgeGateIfOutsideHysteresis(ctx);
-    if (state.props.data.length === 0 && scrollLength > 0 && contentSize <= scrollLength) {
+    if (state.props.data.length === 0 && scrollLength > 0 && contentSize <= scrollLength && !allowEmptyDataChange) {
         set$(ctx, "isAtEnd", true);
         set$(ctx, "isNearEnd", true);
         set$(ctx, "isWithinMaintainScrollAtEndThreshold", true);
@@ -34,7 +39,15 @@ export function checkAtBottom(ctx: StateContext, allowedEdge?: ReachedEdge, allo
     }
     if (contentSize > 0 && queuedInitialLayout) {
         const isContentLess = contentSize < scrollLength;
-        set$(ctx, "isAtEnd", isContentLess || distanceFromEnd <= EDGE_POSITION_EPSILON);
+        const isAtEnd = isContentLess || distanceFromEnd <= EDGE_POSITION_EPSILON;
+        // Committed measurements can grow the extent before the queued follow scroll runs.
+        const deferEndExit =
+            !isAtEnd &&
+            state.measuringContainersInLayout &&
+            (maintainingScrollAtEnd === "pending-instant" || maintainingScrollAtEnd === "pending-animated") &&
+            !state.endFollowInterrupted &&
+            peek$(ctx, "isAtEnd");
+        if (!deferEndExit) set$(ctx, "isAtEnd", isAtEnd);
         set$(ctx, "isNearEnd", isContentLess || distanceFromEnd <= onEndReachedThreshold! * scrollLength);
         set$(
             ctx,
@@ -62,8 +75,7 @@ export function checkAtBottom(ctx: StateContext, allowedEdge?: ReachedEdge, allo
                         state.props.onEndReached &&
                         canDispatchReachedEdge(ctx, "end", allowedEdge, allowGateCreatedInCurrentCheck)
                     ) {
-                        markReachedEdge(ctx, "end");
-                        state.props.onEndReached({ distanceFromEnd: distance });
+                        dispatchReachedEdge(ctx, "end", () => state.props.onEndReached!({ distanceFromEnd: distance }));
                         return true;
                     }
                     return false;
@@ -71,6 +83,7 @@ export function checkAtBottom(ctx: StateContext, allowedEdge?: ReachedEdge, allo
                 (snapshot) => {
                     state.endReachedSnapshot = snapshot;
                 },
+                allowEmptyDataChange,
             );
         }
     }

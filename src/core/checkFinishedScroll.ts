@@ -3,7 +3,7 @@ import { cancelScroll } from "@/core/cancelScroll";
 import { clampScrollOffset } from "@/core/clampScrollOffset";
 import { getNativeScrollPoint } from "@/core/doScrollParams";
 import { finishScrollTo } from "@/core/finishScrollTo";
-import { getCurrentTargetOffset, isEndAlignedLastItemTarget } from "@/core/getCurrentTargetOffset";
+import { getCurrentTargetOffset, isEndAlignedLastItemTarget, isIndexScrollTarget } from "@/core/getCurrentTargetOffset";
 import { initialScrollCompletion, initialScrollWatchdog } from "@/core/initialScrollSession";
 import { getObservedScrollOffset } from "@/core/observedScroll";
 import { Platform } from "@/platform/Platform";
@@ -86,6 +86,15 @@ function shouldFinishInitialZeroTargetScroll(ctx: StateContext) {
     );
 }
 
+/** The target follows its item's measured position; see getCurrentTargetOffset. */
+function isMeasuredIndexTarget(ctx: StateContext, scrollingTo: ActiveScrollTarget) {
+    return (
+        isIndexScrollTarget(ctx, scrollingTo) &&
+        scrollingTo.index !== undefined &&
+        ctx.state.positions[scrollingTo.index] !== undefined
+    );
+}
+
 function getResolvedScrollCompletionState(ctx: StateContext, scrollingTo: ActiveScrollTarget) {
     const { state } = ctx;
     const isWebInitialScroll = Platform.OS === "web" && scrollingTo.isInitialScroll;
@@ -96,7 +105,11 @@ function getResolvedScrollCompletionState(ctx: StateContext, scrollingTo: Active
     const diff1 = Math.abs(scroll - clampedTargetOffset);
     const adjustedTargetOffset = clampedTargetOffset + adjust;
     const diff2 = Math.abs(scroll - adjustedTargetOffset);
-    const canUseAdjustedCompletion = !isWebInitialScroll && (!scrollingTo.animated || Platform.OS === "ios");
+    const hasMeasuredIndexTarget = isMeasuredIndexTarget(ctx, scrollingTo);
+    // The current index offset already includes measurement changes; adding the
+    // applied MVCP adjustment again would accept a second, incorrect landing.
+    const canUseAdjustedCompletion =
+        !isWebInitialScroll && !hasMeasuredIndexTarget && (!scrollingTo.animated || Platform.OS === "ios");
     // Layout can predict the end before an explicit native command lands. Keep its
     // owner until native catches up, so later measurements can correct the target.
     const isWaitingForNativeEnd =
@@ -110,6 +123,9 @@ function getResolvedScrollCompletionState(ctx: StateContext, scrollingTo: Active
 
     return {
         clampedTargetOffset,
+        // A measurement moved the target away from the offset already issued.
+        didTargetOffsetChange: Math.abs(clampedTargetOffset - (scrollingTo.targetOffset ?? scrollingTo.offset)) > 1,
+        hasMeasuredIndexTarget,
         isAtResolvedTarget:
             !isWaitingForNativeEnd &&
             Math.abs(scroll - maxOffset) < 1 &&
@@ -125,14 +141,15 @@ function checkFinishedScrollFrame(ctx: StateContext) {
 
     const { state } = ctx;
     const completionState = getResolvedScrollCompletionState(ctx, scrollingTo);
-    // Passing a newly measured target does not stop the browser's animation toward the issued offset.
-    const isPassingWebTarget =
-        Platform.OS === "web" &&
+    // Passing a newly measured target does not stop the platform's animation toward the issued offset.
+    const isPassingTarget =
+        (Platform.OS === "web" ||
+            (completionState.hasMeasuredIndexTarget && !isEndAlignedLastItemTarget(ctx, scrollingTo))) &&
         scrollingTo.animated &&
         !scrollingTo.isInitialScroll &&
-        Math.abs(completionState.clampedTargetOffset - (scrollingTo.targetOffset ?? scrollingTo.offset)) > 1;
+        completionState.didTargetOffsetChange;
     if (
-        !isPassingWebTarget &&
+        !isPassingTarget &&
         completionState.isAtResolvedTarget &&
         (!scrollingTo.isInitialScroll ||
             state.hasScrolled ||
@@ -143,7 +160,25 @@ function checkFinishedScrollFrame(ctx: StateContext) {
 }
 
 function scrollToFallbackOffset(ctx: StateContext, offset: number, animated = false) {
+    if (Platform.OS !== "web") {
+        // Like doScrollTo, the offset already includes every queued adjustment.
+        ctx.state.initialMountAdjusts = undefined;
+    }
     ctx.state.refScroller.current?.scrollTo({ animated, ...getNativeScrollPoint(ctx, offset) });
+}
+
+/** Initial-scroll retries target the index's current offset, or the offset the session was asked for. */
+function getRetryTargetOffset(ctx: StateContext, scrollingTo: ActiveScrollTarget) {
+    const state = ctx.state;
+    const watchdog = initialScrollWatchdog.get(state);
+    const targetOffset =
+        Platform.OS === "web" || isMeasuredIndexTarget(ctx, scrollingTo)
+            ? getCurrentTargetOffset(ctx, scrollingTo)
+            : (watchdog?.targetOffset ?? scrollingTo.targetOffset ?? state.scrollPending);
+    if (watchdog) {
+        watchdog.targetOffset = targetOffset;
+    }
+    return targetOffset;
 }
 
 // In case checkFinishedScroll does not work correctly, set a maximum timeout
@@ -198,10 +233,11 @@ export function checkFinishedScrollFallback(ctx: StateContext) {
                 state.hasScrolled && (!isStillScrollingTo.isInitialScroll || completionState.isAtResolvedTarget);
             const shouldRetryUnalignedInitialScroll =
                 isStillScrollingTo.isInitialScroll && !completionState.isAtResolvedTarget;
-            const shouldRetryUnalignedEndScroll =
+            const shouldRetryUnalignedIndexScroll =
                 Platform.OS !== "web" &&
                 !isStillScrollingTo.isInitialScroll &&
-                isEndAlignedLastItemTarget(ctx, isStillScrollingTo) &&
+                (isEndAlignedLastItemTarget(ctx, isStillScrollingTo) ||
+                    (isStillScrollingTo.index !== undefined && completionState.didTargetOffsetChange)) &&
                 !completionState.isAtResolvedTarget &&
                 numChecks <= maxChecks;
             const isAnimatedMaintain = !!(
@@ -216,26 +252,31 @@ export function checkFinishedScrollFallback(ctx: StateContext) {
                 !isStillScrollingTo.isInitialScroll &&
                 isStillScrollingTo.animated &&
                 Date.now() - (state.lastNativeScrollTime ?? 0) < USER_MOMENTUM_STALL_TIMEOUT_MS;
-            if ((didMaintainProgress || isMovingNativeRequest) && !completionState.isAtResolvedTarget) {
+            if (
+                (didMaintainProgress || isMovingNativeRequest) &&
+                (!completionState.isAtResolvedTarget || completionState.didTargetOffsetChange)
+            ) {
                 // A stale momentum-end event can arrive during an animation, including a native
                 // status-bar interruption whose sparse final frames precede onScrollToTop.
                 numChecks = 0;
                 scheduleFallbackCheck(100);
             } else if (shouldRetrySilentInitialNativeScroll) {
-                const targetOffset =
-                    initialScrollWatchdog.get(state)?.targetOffset ?? isStillScrollingTo.targetOffset ?? 0;
+                const targetOffset = getRetryTargetOffset(ctx, isStillScrollingTo);
                 const jiggleOffset =
                     targetOffset >= SILENT_INITIAL_SCROLL_TARGET_EPSILON
                         ? targetOffset - SILENT_INITIAL_SCROLL_TARGET_EPSILON
                         : targetOffset + SILENT_INITIAL_SCROLL_TARGET_EPSILON;
                 initialScrollCompletion.markSilentInitialScrollRetry(state);
                 scrollToFallbackOffset(ctx, jiggleOffset);
+                // Adjustments can move the target while the nudge is pending, so return to its current offset.
                 state.scheduledWork.frame(
-                    () => scrollToFallbackOffset(ctx, targetOffset),
+                    () => scrollToFallbackOffset(ctx, getRetryTargetOffset(ctx, isStillScrollingTo)),
                     "checkFinishedScrollRetryFrame",
                 );
                 scheduleFallbackCheck(SILENT_INITIAL_SCROLL_RETRY_DELAY_MS);
-            } else if (shouldRetryUnalignedEndScroll) {
+            } else if (shouldRetryUnalignedIndexScroll) {
+                // Completion compares against the command actually in flight, including a measured retarget.
+                isStillScrollingTo.targetOffset = completionState.clampedTargetOffset;
                 scrollToFallbackOffset(ctx, completionState.clampedTargetOffset, !!isStillScrollingTo.animated);
                 scheduleFallbackCheck(100);
             } else if (
@@ -258,15 +299,7 @@ export function checkFinishedScrollFallback(ctx: StateContext) {
                 }
             } else {
                 if (isNativeInitialPending || shouldRetryUnalignedInitialScroll) {
-                    const watchdog = initialScrollWatchdog.get(state);
-                    const targetOffset =
-                        Platform.OS === "web"
-                            ? completionState.clampedTargetOffset
-                            : (watchdog?.targetOffset ?? isStillScrollingTo.targetOffset ?? state.scrollPending);
-                    if (Platform.OS === "web" && watchdog) {
-                        watchdog.targetOffset = targetOffset;
-                    }
-                    scrollToFallbackOffset(ctx, targetOffset);
+                    scrollToFallbackOffset(ctx, getRetryTargetOffset(ctx, isStillScrollingTo));
                 }
                 scheduleFallbackCheck(silentInitialDispatch ? SILENT_INITIAL_SCROLL_RETRY_DELAY_MS : 100);
             }

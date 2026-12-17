@@ -4,6 +4,7 @@ import "../setup"; // Import global test setup
 import { Platform } from "@/platform/Platform";
 import * as calculateItemsInViewModule from "../../src/core/calculateItemsInView";
 import { invalidateFixedItemSizes } from "../../src/core/containerItemMetadata";
+import * as doMaintainScrollAtEndModule from "../../src/core/doMaintainScrollAtEnd";
 import { interruptMaintainScrollAtEnd } from "../../src/core/finishMaintainScrollAtEnd";
 import { scrollToEnd } from "../../src/core/scrollToEnd";
 import {
@@ -72,6 +73,24 @@ describe("updateItemSizes", () => {
         Platform.OS = prevPlatform;
     });
 
+    it("preserves layout end following after a child measures during a data change", async () => {
+        mockState.didDataChange = true;
+        mockState.isFirst = false;
+        mockState.props.maintainScrollAtEnd = { onDataChange: false, onItemLayout: true };
+        const follow = spyOn(doMaintainScrollAtEndModule, "doMaintainScrollAtEnd").mockReturnValue(true);
+        try {
+            updateItemSizes(mockCtx, { itemKey: "item_0", size: { height: 150, width: 400 } });
+            expect(mockState.sizesKnown.get("item_0")).toBe(150);
+            expect(follow).not.toHaveBeenCalled();
+            mockState.didDataChange = false;
+            await Promise.resolve();
+            expect(follow).toHaveBeenCalledTimes(1);
+        } finally {
+            follow.mockRestore();
+            mockState.scheduledWork.dispose();
+        }
+    });
+
     it("keeps a fixed row's new measurement when it becomes dynamic", () => {
         mockState.props.getFixedItemSize = () => 100;
         updateOneItemSize(mockCtx, "item_0", { height: 100, width: 400 });
@@ -83,6 +102,23 @@ describe("updateItemSizes", () => {
 
         expect(mockState.sizesKnown.get("item_0")).toBe(100);
         expect(mockState.fixedItemSizeKeys?.has("item_0")).toBe(false);
+    });
+
+    it("keeps positions current when a first measurement matches the size its position used", () => {
+        mockState.sizes.set("item_0", 100);
+        mockState.positionsAreCurrent = true;
+        updateOneItemSize(mockCtx, "item_0", { height: 100, width: 400 });
+        expect(mockState.positionsAreCurrent).toBe(true);
+
+        // Native layout reports a row that matches its estimate as slightly under it
+        mockState.sizes.set("item_2", 100);
+        expect(updateOneItemSize(mockCtx, "item_2", { height: 99.9999, width: 400 })).toBe(0);
+        expect(mockState.sizesKnown.get("item_2")).toBe(100);
+        expect(mockState.positionsAreCurrent).toBe(true);
+
+        mockState.sizes.set("item_1", 100);
+        updateOneItemSize(mockCtx, "item_1", { height: 101, width: 400 });
+        expect(mockState.positionsAreCurrent).toBe(false);
     });
 
     it("follows every web size measurement before the next frame without replacing the end request", async () => {
