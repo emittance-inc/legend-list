@@ -21,6 +21,9 @@ export function canApplyDataChangeInRender(ctx: StateContext) {
     return (
         !state.isFirst &&
         !state.didColumnsChange &&
+        // React can discard the render that refilled an empty list. The next commit then still hides the rows until
+        // they are measured, which only the layout effect path triggers.
+        state.handledFreshDataTransitionEpoch === state.freshDataTransitionEpoch &&
         !maintainVisibleContentPosition.data &&
         !maintainScrollAtEnd &&
         !anchoredEndSpace &&
