@@ -380,6 +380,42 @@ for (const model of ["default", "react-reset", "extent-first", "inset-first", "a
     }
 }
 
+const hostParent = (node: ReactTestInstance | null) => {
+    let parent = node?.parent ?? null;
+    while (parent && typeof parent.type !== "string") parent = parent.parent;
+    return parent;
+};
+
+for (const footerStyle of [{ flexGrow: 1 }, { flex: 1 }]) {
+    it(`lets a growing footer fill a taller content container (${JSON.stringify(footerStyle)})`, () => {
+        const { KeyboardAwareLegendList } =
+            require("../../src/integrations/keyboard") as typeof import("../../src/integrations/keyboard");
+        let renderer!: ReactTestRenderer;
+        try {
+            act(() => {
+                renderer = TestRenderer.create(
+                    <KeyboardAwareLegendList
+                        contentContainerStyle={{ minHeight: VIEWPORT }}
+                        data={["row"]}
+                        ListFooterComponent={<View testID="footer" />}
+                        ListFooterComponentStyle={footerStyle}
+                        recycleItems={false}
+                        renderItem={() => null}
+                    />,
+                );
+            });
+            // Every view between the footer and the content container has to grow with it.
+            let parent = hostParent(hostParent(renderer.root.findByProps({ testID: "footer" })));
+            expect(parent).not.toBeNull();
+            for (; parent; parent = hostParent(parent)) {
+                expect(StyleSheet.flatten(parent.props.style).flexGrow).toBe(1);
+            }
+        } finally {
+            act(() => renderer?.unmount());
+        }
+    });
+}
+
 it("keeps the footer's cross-axis alignment when it shares the extent wrapper", () => {
     const { KeyboardAwareLegendList } =
         require("../../src/integrations/keyboard") as typeof import("../../src/integrations/keyboard");
@@ -397,11 +433,6 @@ it("keeps the footer's cross-axis alignment when it shares the extent wrapper", 
                 />,
             );
         });
-        const hostParent = (node: ReactTestInstance | null) => {
-            let parent = node?.parent ?? null;
-            while (parent && typeof parent.type !== "string") parent = parent.parent;
-            return parent;
-        };
         const container = hostParent(hostParent(renderer.root.findByProps({ testID: "footer" })));
         const style = StyleSheet.flatten(container?.props.style ?? scrollProps.contentContainerStyle);
         expect(style.alignItems).toBe("center");
