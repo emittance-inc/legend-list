@@ -1040,7 +1040,16 @@ const LegendListInner = typedForwardRef(function LegendListInner<T>(
         state.didColumnsChange = false;
         state.didDataChange = false;
         state.isFirst = false;
-    }, [dataProp, dataKey, dataVersion, numColumnsProp, nextScrollAxisGap, alwaysRenderIndices.arr.join(",")]);
+    }, [
+        dataProp,
+        // Covers a discarded render: going back to the committed data leaves dataProp unchanged.
+        dataChangeEpoch,
+        dataKey,
+        dataVersion,
+        numColumnsProp,
+        nextScrollAxisGap,
+        alwaysRenderIndices.arr.join(","),
+    ]);
 
     useLayoutEffect(() => {
         const hadFixedItemSize = !!previousGetFixedItemSize.current;
