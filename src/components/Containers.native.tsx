@@ -24,7 +24,6 @@ interface ContainersLayerProps {
     children: React.ReactNode;
     contentRowGap?: number;
     footer?: React.ReactNode;
-    footerFlexGrow?: number;
     freshDataTransitionEpoch: number;
     horizontal: boolean;
     renderRows: boolean;
@@ -35,7 +34,6 @@ const ContainersLayer = typedMemo(function ContainersLayer({
     children,
     contentRowGap,
     footer,
-    footerFlexGrow,
     freshDataTransitionEpoch,
     horizontal,
     renderRows,
@@ -105,7 +103,6 @@ const ContainersLayer = typedMemo(function ContainersLayer({
                 contentAlignItems={ctx.state.props.contentContainerAlignItems}
                 contentRowGap={contentRowGap}
                 footer={footer}
-                footerFlexGrow={footerFlexGrow}
             >
                 {layer}
             </ContentExtent>
@@ -120,7 +117,6 @@ export const Containers = typedMemo(function Containers<ItemT>({
     activeItemKeys,
     contentRowGap,
     footer,
-    footerFlexGrow,
     freshDataTransitionEpoch,
     horizontal,
     recycleItems,
@@ -156,7 +152,6 @@ export const Containers = typedMemo(function Containers<ItemT>({
         <ContainersLayer
             contentRowGap={contentRowGap}
             footer={footer}
-            footerFlexGrow={footerFlexGrow}
             freshDataTransitionEpoch={freshDataTransitionEpoch}
             horizontal={horizontal}
             renderRows={renderRows}

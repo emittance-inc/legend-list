@@ -55,7 +55,6 @@ type ContentExtentProps = {
     contentAlignItems?: ViewStyle["alignItems"];
     contentRowGap?: number;
     footer?: React.ReactNode;
-    footerFlexGrow?: number;
 };
 
 /**
@@ -80,7 +79,6 @@ function ReanimatedContentExtent({
     contentAlignItems,
     contentRowGap = 0,
     footer,
-    footerFlexGrow,
 }: ContentExtentProps) {
     const holdShrink = useContext(HoldContentShrinkContext);
     const extent = useSharedValue(committedSize);
@@ -102,13 +100,13 @@ function ReanimatedContentExtent({
     // An explicit 0 rather than no key: a key dropped from an animated style keeps its last value.
     const style = useAnimatedStyle(() => ({ minHeight: holdShrink ? extent.value : 0 }), [holdShrink]);
     // The wrapper takes the content container's place as the footer's parent: give it the same gap
-    // and cross-axis alignment, and the room a growing footer fills in a taller container.
+    // and cross-axis alignment.
     const wrapperStyle = useMemo(
         () =>
-            contentRowGap || contentAlignItems || footerFlexGrow
-                ? [{ alignItems: contentAlignItems, flexGrow: footerFlexGrow, rowGap: contentRowGap }, style]
+            contentRowGap || contentAlignItems
+                ? [{ alignItems: contentAlignItems, rowGap: contentRowGap }, style]
                 : style,
-        [contentAlignItems, contentRowGap, footerFlexGrow, style],
+        [contentAlignItems, contentRowGap, style],
     );
 
     if (footer) {
