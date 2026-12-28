@@ -17,7 +17,6 @@ import { setFooterSize, setHeaderSize } from "@/core/updateContentMetrics";
 import { useStableRenderComponent } from "@/hooks/useStableRenderComponent";
 import { LayoutView } from "@/platform/LayoutView";
 import { Platform } from "@/platform/Platform";
-import { StyleSheet } from "@/platform/StyleSheet";
 import { isScreenReaderEnabled } from "@/platform/screenReader";
 import type {
     LayoutChangeEvent,
@@ -243,8 +242,6 @@ export const ListComponent = typedMemo(function ListComponent<ItemT>({
             ? footer
             : undefined;
     const rowGap = extentFooter && (contentContainerStyle.rowGap ?? contentContainerStyle.gap);
-    const footerStyle = extentFooter && (StyleSheet.flatten(ListFooterComponentStyle) as ViewStyle | undefined);
-    const footerFlexGrow = footerStyle?.flexGrow ?? footerStyle?.flex;
 
     return (
         <SnapOrScroll
@@ -300,7 +297,6 @@ export const ListComponent = typedMemo(function ListComponent<ItemT>({
                     activeItemKeys={activeItemKeys}
                     contentRowGap={typeof rowGap === "number" ? Math.max(0, rowGap) : undefined}
                     footer={extentFooter}
-                    footerFlexGrow={typeof footerFlexGrow === "number" ? footerFlexGrow : undefined}
                     freshDataTransitionEpoch={freshDataTransitionEpoch}
                     getRenderedItem={getRenderedItem}
                     horizontal={horizontal!}

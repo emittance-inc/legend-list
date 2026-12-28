@@ -185,7 +185,6 @@ export interface ContentExtentComponentInternalProps {
     contentAlignItems?: ViewStyle["alignItems"];
     contentRowGap?: number;
     footer?: React.ReactNode;
-    footerFlexGrow?: number;
 }
 
 // Internal bridge for integrations, not part of the public list ref contract.

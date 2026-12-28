@@ -14,7 +14,6 @@ export interface ContainersProps<ItemT> {
     activeItemKeys: ReadonlySet<string> | undefined;
     contentRowGap?: number;
     footer?: React.ReactNode;
-    footerFlexGrow?: number;
     freshDataTransitionEpoch: number;
     horizontal: boolean;
     recycleItems: boolean;
